@@ -1,0 +1,28 @@
+{
+  "tokenizer": "mdl.json",
+  "vocab_size": 2729,
+  "sets": {
+    "conv_val": {
+      "prefix_hex": "497361",
+      "target_bytes": 53160,
+      "target_sha256": "b0155771b9f9ea05b994fb471c88fe35b01d5a66262c9a9e15f1a7908988e05d",
+      "control_bpb_recounted": "1.044495",
+      "u32_path": "conv_val_v2729.u32",
+      "u32_sha256": "b3229266df3e59f520aa6bcd88d13ac0f0400f0afe022f1b5240e965b103a9e3",
+      "skip": 2,
+      "count": 18223,
+      "padded": 18432
+    },
+    "found_v3_val": {
+      "prefix_hex": "4d697373",
+      "target_bytes": 50911,
+      "target_sha256": "4b5db20089ed4006f1038d0707c1fcf505bc05bda772f50007239f2359cc36e4",
+      "control_bpb_recounted": "1.057620",
+      "u32_path": "found_v3_val_v2729.u32",
+      "u32_sha256": "de5055558fd2eaae27867da948dcfcb407dc07cd1b802d05d6e3519abef8fa91",
+      "skip": 1,
+      "count": 17431,
+      "padded": 17920
+    }
+  }
+}
