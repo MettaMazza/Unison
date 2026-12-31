@@ -1,0 +1,14 @@
+# Binary weights, datasets, build artifacts, secrets, and macOS clutter
+*.u2ckpt
+*.u32
+*.safetensors
+*.olean
+*.o
+.DS_Store
+._*
+__pycache__/
+*.pyc
+.env
+*bot_token*
+*secrets*
+withheld/

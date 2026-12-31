@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "Unison: Strictly Unsigned, Zero-Axiom Language Modeling in Smithian Fold Theory"
+message: "If you reference Unison, its Lean 4.35.0 proofs, or its empirical findings, please cite this repository and the associated Zenodo records."
+type: software
+authors:
+  - family-names: Smith
+    given-names: Maria
+    affiliation: Ernos Labs
+    orcid: "https://orcid.org/0009-0006-4259-6932"
+repository-code: "https://github.com/MettaMazza/Unison"
+url: "https://doi.org/10.5281/zenodo.25071740"
+license: CC-BY-4.0
+date-released: "2026-12-31"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25459880"
+    description: "Unison v2 Version 5.0 (Published Zenodo Preprint)"
+  - type: doi
+    value: "10.5281/zenodo.25071740"
+    description: "Unison Concept DOI (All Versions)"
+  - type: doi
+    value: "10.5281/zenodo.25056363"
+    description: "Smithian Fold Theory Master Lean 4 Formal Verification"
