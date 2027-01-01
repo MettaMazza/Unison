@@ -137,5 +137,29 @@
       "vs_m3_ultra": 11.72
     }
   ],
-  "B16_40gb_note": "OOM on 40GB A100 because current engine stores uncompressed u64 activations without activation checkpointing"
+  "B16_40gb_note": "Resolved in Step 3B via bit-exact --grad-ckpt 1 (0 bit diffs across 393,856 gradients; B=32 V=2729 and B=16 V=16384 fit cleanly on 40GB A100, and B=8 V=16384 fits on 23GB L4).",
+  "step3b_a100_verified": {
+    "utc": "2027-01-01T20:15:00Z",
+    "commit": "6334fb9",
+    "device": "NVIDIA A100-SXM4-40GB",
+    "parity": "gemm_diffs=0 splitk_diffs=0 attn_loss_diffs=0 attn_grad_diffs=0 ckpt_loss_diffs=0 ckpt_grad_diffs=0 total_grads=393856 hermite_p6_step5_loss=[5.672936,5.672936] ef=0",
+    "benchmarks": [
+      {"V": 2729, "pos16": 6, "mma_u8": 1, "B_seq": 8, "grad_ckpt": 0, "tok_per_sec": 12838, "fwd_ms": 87, "bwd_ms": 217, "opt_ms": 14, "ef": 0, "vs_m3_ultra": 12.84},
+      {"V": 2729, "pos16": 6, "mma_u8": 1, "B_seq": 32, "grad_ckpt": 1, "tok_per_sec": 12057, "fwd_ms": 319, "bwd_ms": 1024, "opt_ms": 14, "ef": 0, "vs_m3_ultra": 12.06},
+      {"V": 16384, "pos16": 6, "mma_u8": 1, "B_seq": 16, "grad_ckpt": 1, "tok_per_sec": 10651, "fwd_ms": 198, "bwd_ms": 554, "opt_ms": 16, "ef": 0, "vs_m3_ultra": 10.65}
+    ]
+  },
+  "step3c_l4_xray_verified": {
+    "utc": "2027-01-01T20:41:12Z",
+    "commit": "c927e6d",
+    "device": "NVIDIA L4 (23034 MiB, sm_89)",
+    "upgrades": "2-stage double-buffered 128x64 MMA128 + zero-64bit-div Möller-Granlund 128/64 div + RMSNorm row-preinv + cached loss psiF + 4x strip pack_trans + Split-K S=4/2 tuning",
+    "parity": "gemm_diffs=0 splitk_diffs=0 attn_loss_diffs=0 attn_grad_diffs=0 ckpt_loss_diffs=0 ckpt_grad_diffs=0 total_grads=393856 hermite_p6_step5_loss=[5.672936,5.672936] ef=0",
+    "benchmarks": [
+      {"V": 2729, "pos16": 6, "mma_u8": 1, "B_seq": 8, "grad_ckpt": 1, "tok_per_sec": 5186, "fwd_ms": 197, "bwd_ms": 554, "opt_ms": 37, "ef": 0, "prof_fwd": "total=200 pack=16 gemm=67 attn_mm=22 attn_sf=31 norm=27 loss=11", "prof_bwd": "total=558 pack=85 gemm=188 attn_mm=51 attn_ds=65"},
+      {"V": 16384, "pos16": 6, "mma_u8": 1, "B_seq": 8, "grad_ckpt": 1, "tok_per_sec": 4874, "fwd_ms": 220, "bwd_ms": 574, "opt_ms": 45, "ef": 0, "prof_fwd": "total=219 pack=16 gemm=73 attn_mm=22 attn_sf=30 norm=27 loss=24", "prof_bwd": "total=583 pack=94 gemm=202 attn_mm=52 attn_ds=65", "bwd_gemm_speedup_vs_e58c3a5": "270ms -> 202ms (-25.2%, 1.34x faster)"}
+    ],
+    "colab_compute_units_verified": 1974.8,
+    "runtime_unassigned_verified": true
+  }
 }

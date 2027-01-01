@@ -562,6 +562,16 @@ static void populate_param_shifts(ModelBuffers *mb) {
     } else if (cfg.step_policy == 12U) {
         s_E = sh_d + sh_r; s_Wout = sh_d + sh_r; s_gf = sh_d + sh_r; s_g = sh_d + sh_r;
         s_lin = sh_d; s_wo = sh_d + sh_r; s_wd = sh_df + sh_r;
+    } else if (cfg.step_policy == 13U) {
+        /* Exact Parseval-balanced policy: uniform ΔW_eff = eta / 2^sh_df across all linear/output/norm groups */
+        uint32_t sh_wd_diff = (sh_df > sh_d) ? (sh_df - sh_d) : 0U;
+        s_wd = 0U;
+        s_lin = sh_wd_diff;
+        s_wo = sh_wd_diff;
+        s_Wout = sh_wd_diff;
+        s_E = sh_wd_diff;
+        s_g = sh_df;
+        s_gf = sh_df;
     }
     uint32_t wd_bit = 0x80000000U;
     for (size_t i = 0U; i < (size_t)cfg.V * d; ++i) ps[mb->pl.off_E + i] = s_E | wd_bit;
@@ -1583,12 +1593,17 @@ static void apply_hermite_step_q24(CudaCtx *ctx, ModelBuffers *mb, uint64_t *W_d
     sync_and_check("apply_hermite_step_q24");
 }
 
-static void load_batch_from_stream(ModelBuffers *mb, const uint32_t *stream, size_t stream_len, uint64_t seq_cursor) {
+static void load_batch_from_stream(ModelBuffers *mb, const uint32_t *stream, size_t stream_len,
+                                   uint64_t seq_cursor, uint32_t seq_stride = 0U) {
     uint32_t T = mb->cfg.T;
-    size_t num_seqs = (stream_len > (size_t)T) ? ((stream_len - 1U) / (size_t)T) : 1U;
+    uint32_t stride = (seq_stride > 0U) ? seq_stride : T;
+    size_t num_seqs = (seq_stride > 0U)
+        ? (stream_len / (size_t)stride)
+        : ((stream_len > (size_t)T) ? ((stream_len - 1U) / (size_t)T) : 1U);
+    if (num_seqs == 0U) num_seqs = 1U;
     for (uint32_t b = 0U; b < mb->B_seq; ++b) {
         size_t sidx = (size_t)((seq_cursor + (uint64_t)b) % (uint64_t)num_seqs);
-        size_t pos = sidx * (size_t)T;
+        size_t pos = sidx * (size_t)stride;
         for (uint32_t t = 0U; t < T; ++t) {
             mb->h_tokens[(size_t)b * T + t] = stream[pos + t];
             mb->h_targets[(size_t)b * T + t] = stream[pos + t + 1U];
@@ -2556,6 +2571,7 @@ static uint32_t run_app(const CliArgs &args) {
         uint32_t eval_batch     = os_parse_u32(os_get_arg(args, "--eval-batches", "8"));
         uint32_t save_every     = os_parse_u32(os_get_arg(args, "--save-every", "50"));
         uint64_t seq_offset     = os_parse_u64(os_get_arg(args, "--seq-offset", "0"));
+        uint32_t seq_stride     = os_parse_u32(os_get_arg(args, "--seq-stride", "0"));
         uint32_t win_steps      = os_parse_u32(os_get_arg(args, "--window-steps", "0"));
         uint32_t fixed_k        = os_parse_u32(os_get_arg(args, "--fixed-k", "0"));
         uint32_t k_min          = os_parse_u32(os_get_arg(args, "--k-min", "0"));
@@ -2612,7 +2628,7 @@ static uint32_t run_app(const CliArgs &args) {
                 uint64_t dir_cursor = seq_offset + (uint64_t)(s - 1U) * (uint64_t)dir_accum * (uint64_t)B_seq;
                 uint64_t dir_lo_sum = 0ULL;
                 for (uint32_t a = 0U; a < dir_accum; ++a) {
-                    load_batch_from_stream(&mb, train_stream, train_len, dir_cursor + (uint64_t)a * (uint64_t)B_seq);
+                    load_batch_from_stream(&mb, train_stream, train_len, dir_cursor + (uint64_t)a * (uint64_t)B_seq, seq_stride);
                     uint64_t lo = 0ULL, hi = 0ULL;
                     run_forward(&ctx, &mb, mb.W, 1U, &lo, &hi);
                     run_backward(&ctx, &mb, (a == 0U) ? 1U : 0U);
