@@ -252,11 +252,72 @@ __device__ __forceinline__ u128_t u128_shl(u128_t a, uint32_t s) {
 }
 
 /*
+ * Exact pure-unsigned Möller-Granlund (2011) Algorithm 2 reciprocal:
+ * returns `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63`.
+ * Uses ONE 32-bit unsigned division + pure 64-bit mul/mulhi (ZERO 64-bit divisions!).
+ */
+__device__ __forceinline__ uint64_t mg_recip64(uint64_t d) {
+    if (d == (1ULL << 63U)) return 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t d0  = d & 1ULL;
+    uint64_t d9  = d >> 55U;
+    uint64_t d40 = (d >> 24U) + 1ULL;
+    uint64_t d63 = (d >> 1U) + d0;
+
+    uint64_t v0 = (uint64_t)(0x7FD00U / (uint32_t)d9);
+    uint64_t v1 = (v0 << 11U) - ((v0 * v0 * d40) >> 40U) - 1ULL;
+    uint64_t v2 = (v1 << 13U) + ((v1 * ((1ULL << 60U) - v1 * d40)) >> 47U);
+
+    uint64_t e  = (~(v2 * d63) + 1ULL) + ((d0 != 0ULL) ? (v2 >> 1U) : 0ULL);
+    uint64_t v3 = (v2 << 31U) + (mulhi(v2, e) >> 1U);
+
+    uint64_t plo = v3 * d;
+    uint64_t sum_hi = mulhi(v3, d) + d;
+    if (sum_hi < d) {
+        v3 -= 1ULL;
+        plo = v3 * d;
+        sum_hi = mulhi(v3, d) + d;
+    }
+    uint64_t rem_hi = ~sum_hi;
+    uint64_t rem_lo = ~plo;
+    while (rem_hi > 0ULL || rem_lo >= d) {
+        v3 += 1ULL;
+        uint64_t borrow = (rem_lo < d) ? 1ULL : 0ULL;
+        rem_lo -= d;
+        rem_hi -= borrow;
+    }
+    return v3;
+}
+
+/*
+ * Exact pure-unsigned Möller-Granlund (2011) Algorithm 4 (2-by-1 division):
+ * Given normalized `dn >= 2^63`, `v = mg_recip64(dn)`, and `u1 < dn`,
+ * returns exact `floor((u1 * 2^64 + u0) / dn)` and sets `*rem_shifted` in `[0, dn - 1]`.
+ */
+__device__ __forceinline__ uint64_t mg_divmod_norm(uint64_t u1, uint64_t u0, uint64_t dn, uint64_t v,
+                                                   uint64_t *rem_shifted) {
+    uint64_t q0 = u0 + v * u1;
+    uint64_t carry = (q0 < u0) ? 1ULL : 0ULL;
+    uint64_t q1 = u1 + mulhi(v, u1) + carry;
+    q1 += 1ULL;
+    bool q1_wrap = (q1 == 0ULL);
+    uint64_t r = u0 - q1 * dn;
+    if (r > q0 || q1_wrap) {
+        q1 -= 1ULL;
+        r += dn;
+    }
+    if (r >= dn) {
+        q1 += 1ULL;
+        r -= dn;
+    }
+    *rem_shifted = r;
+    return q1;
+}
+
+/*
  * Exact unsigned 128-bit by 64-bit division returning 64-bit quotient & remainder.
  * Precondition: `den > 0` and `num.hi < den` (so quotient fits in `uint64_t`).
- * Uses native hardware 64-bit division when `num.hi == 0` and exact unsigned
- * base-2^32 Knuth division (Hacker's Delight `divlu`, pure unsigned `uint64_t`)
- * when `0 < num.hi < den`. Bit-for-bit identical to Lean `Nat.div` / `Nat.mod`.
+ * Uses pure-unsigned Möller-Granlund 2-by-1 division (ZERO 64-bit divisions!).
+ * Bit-for-bit identical to Lean `Nat.div` / `Nat.mod`.
  */
 __device__ __forceinline__ uint64_t u128_divmod64(u128_t num, uint64_t den, uint64_t *rem_out,
                               uint32_t *err_flags) {
@@ -266,9 +327,15 @@ __device__ __forceinline__ uint64_t u128_divmod64(u128_t num, uint64_t den, uint
         return 0ULL;
     }
     if (num.hi == 0ULL) {
-        uint64_t q = num.lo / den;
-        *rem_out = num.lo - q * den;
-        return q;
+        if (num.lo < den) {
+            *rem_out = num.lo;
+            return 0ULL;
+        }
+        if ((num.lo | den) <= 0xFFFFFFFFULL) {
+            uint32_t q32 = (uint32_t)num.lo / (uint32_t)den;
+            *rem_out = num.lo - (uint64_t)q32 * den;
+            return (uint64_t)q32;
+        }
     }
     if (num.hi >= den) {
         flag_err(err_flags, 1U);
@@ -287,35 +354,15 @@ __device__ __forceinline__ uint64_t u128_divmod64(u128_t num, uint64_t den, uint
         *rem_out = rem;
         return quot;
     }
-    /* Exact Knuth 2-digit base-2^32 division for `0 < num.hi < den` (pure unsigned `uint64_t`) */
     uint32_t s = (uint32_t)clz(den);
     uint64_t dn = den << s;
-    uint64_t dn1 = dn >> 32U;
-    uint64_t dn0 = dn & 0xFFFFFFFFULL;
-    uint64_t un64 = (s == 0U) ? num.hi : ((num.hi << s) | (num.lo >> (64U - s)));
-    uint64_t un10 = num.lo << s;
-    uint64_t un1 = un10 >> 32U;
-    uint64_t un0 = un10 & 0xFFFFFFFFULL;
-    const uint64_t base32 = (1ULL << 32U);
-
-    uint64_t q1 = un64 / dn1;
-    uint64_t rhat = un64 - q1 * dn1;
-    while (q1 >= base32 || (q1 * dn0 > ((rhat << 32U) | un1))) {
-        q1 -= 1ULL;
-        rhat += dn1;
-        if (rhat >= base32) break;
-    }
-    uint64_t un21 = (un64 << 32U) + un1 - q1 * dn;
-
-    uint64_t q0 = un21 / dn1;
-    rhat = un21 - q0 * dn1;
-    while (q0 >= base32 || (q0 * dn0 > ((rhat << 32U) | un0))) {
-        q0 -= 1ULL;
-        rhat += dn1;
-        if (rhat >= base32) break;
-    }
-    *rem_out = ((un21 << 32U) + un0 - q0 * dn) >> s;
-    return (q1 << 32U) | q0;
+    uint64_t v = mg_recip64(dn);
+    uint64_t u1 = (s == 0U) ? num.hi : ((num.hi << s) | (num.lo >> (64U - s)));
+    uint64_t u0 = num.lo << s;
+    uint64_t r_sh = 0ULL;
+    uint64_t q = mg_divmod_norm(u1, u0, dn, v, &r_sh);
+    *rem_out = r_sh >> s;
+    return q;
 }
 
 /* Exact `Numerical.Entry001` nearest-integer division `round(num / den)` for 128/64. */
@@ -327,6 +374,27 @@ __device__ __forceinline__ uint64_t u128_round_div64(u128_t num, uint64_t den, u
         if (q == 0xFFFFFFFFFFFFFFFFULL) {
             flag_err(err_flags, 1U);
         }
+        q += 1ULL;
+    }
+    return q;
+}
+
+/* Exact 128/64 nearest-integer division using precomputed `(s = clz(den), dn = den << s, v = mg_recip64(dn))`. */
+__device__ __forceinline__ uint64_t u128_round_div64_preinv(
+    u128_t num, uint64_t den, uint32_t s, uint64_t dn, uint64_t v, uint32_t *err_flags) {
+    if (num.hi == 0ULL && num.lo < den) {
+        return (num.lo >= (den - num.lo)) ? 1ULL : 0ULL;
+    }
+    if (num.hi >= den) {
+        return u128_round_div64(num, den, err_flags);
+    }
+    uint64_t u1 = (s == 0U) ? num.hi : ((num.hi << s) | (num.lo >> (64U - s)));
+    uint64_t u0 = num.lo << s;
+    uint64_t r_sh = 0ULL;
+    uint64_t q = mg_divmod_norm(u1, u0, dn, v, &r_sh);
+    uint64_t rem = r_sh >> s;
+    if (rem >= (den - rem)) {
+        if (q == 0xFFFFFFFFFFFFFFFFULL) flag_err(err_flags, 1U);
         q += 1ULL;
     }
     return q;
@@ -1371,6 +1439,9 @@ __global__ void prod_rms_norm_fwd(
     __shared__ uint64_t s_lo[64];
     __shared__ uint64_t s_hi[64];
     __shared__ uint64_t s_r;
+    __shared__ uint32_t s_r_sh;
+    __shared__ uint64_t s_rn;
+    __shared__ uint64_t s_rv;
 
     u128_t sq = u128_zero();
     for (uint32_t i = lid; i < d; i += 64U) {
@@ -1398,6 +1469,13 @@ __global__ void prod_rms_norm_fwd(
         }
         s_r = r;
         r_out[row] = r;
+        if (r != 0ULL) {
+            uint32_t r_sh = (uint32_t)clz(r);
+            uint64_t rn = r << r_sh;
+            s_r_sh = r_sh;
+            s_rn = rn;
+            s_rv = mg_recip64(rn);
+        }
     }
     __syncthreads();
     uint64_t r = s_r;
@@ -1409,13 +1487,16 @@ __global__ void prod_rms_norm_fwd(
         }
         return;
     }
+    uint32_t r_sh = s_r_sh;
+    uint64_t rn = s_rn;
+    uint64_t rv = s_rv;
     for (uint32_t i = lid; i < d; i += 64U) {
         dp64_t xi = dp64_unpack(x[base + i], err_flags);
         if (xi.present == 0U) {
             y_raw_out[base + i] = 0ULL;
             y_out[base + i] = 0ULL;
         } else {
-            uint64_t nm = u128_round_div64(u128_shl(u128_from_u64(xi.mag), UNISON_B), r, err_flags);
+            uint64_t nm = u128_round_div64_preinv(u128_shl(u128_from_u64(xi.mag), UNISON_B), r, r_sh, rn, rv, err_flags);
             uint64_t y_raw = dp64_pack_checked(xi.dir, nm, err_flags);
             y_raw_out[base + i] = y_raw;
             y_out[base + i] = dp64_mul(y_raw, gamma[i], err_flags);
@@ -1457,6 +1538,9 @@ __global__ void prod_rms_norm_bwd(
     __shared__ uint64_t s_rl[64];
     __shared__ uint64_t s_rh[64];
     __shared__ uint64_t s_mean_dot;
+    __shared__ uint32_t s_r_sh;
+    __shared__ uint64_t s_rn;
+    __shared__ uint64_t s_rv;
 
     acc128_t dot_acc = acc128_empty();
     for (uint32_t i = lid; i < d; i += 64U) {
@@ -1503,9 +1587,17 @@ __global__ void prod_rms_norm_bwd(
             mean_dot = dp64_pack_checked(1U, m, err_flags);
         }
         s_mean_dot = mean_dot;
+        uint32_t r_sh = (uint32_t)clz(r);
+        uint64_t rn = r << r_sh;
+        s_r_sh = r_sh;
+        s_rn = rn;
+        s_rv = mg_recip64(rn);
     }
     __syncthreads();
     uint64_t mean_dot = s_mean_dot;
+    uint32_t r_sh = s_r_sh;
+    uint64_t rn = s_rn;
+    uint64_t rv = s_rv;
 
     for (uint32_t i = lid; i < d; i += 64U) {
         uint64_t sub_term = dp64_mul(y_raw[base + i], mean_dot, err_flags);
@@ -1514,7 +1606,7 @@ __global__ void prod_rms_norm_bwd(
         if (da.present == 0U) {
             dx_out[base + i] = 0ULL;
         } else {
-            uint64_t dx_mag = u128_round_div64(u128_shl(u128_from_u64(da.mag), UNISON_B), r, err_flags);
+            uint64_t dx_mag = u128_round_div64_preinv(u128_shl(u128_from_u64(da.mag), UNISON_B), r, r_sh, rn, rv, err_flags);
             dx_out[base + i] = dp64_pack_checked(da.dir, dx_mag, err_flags);
         }
     }
@@ -3530,13 +3622,15 @@ __global__ void prod_loss_and_logit_grad_tg(
     M.dir = s_mdir[0];
     M.mag = s_mmag[0];
 
-    /* Pass 2: local sum Z_Q40 */
+    /* Pass 2: local sum Z_Q40 (cache `m` in `dlogits` when `do_grad != 0` to eliminate 2nd `psi_f_q40`!) */
     uint64_t localZ = 0ULL;
     for (uint32_t v = lid; v < V; v += 256U) {
         uint64_t q = 0ULL;
         uint64_t r = 0ULL;
         gap_from_ceil(M, logits[base + v], &q, &r, err_flags);
-        localZ += psi_f_q40(q, r, err_flags);
+        uint64_t m = psi_f_q40(q, r, err_flags);
+        if (do_grad != 0U) dlogits[base + v] = m;
+        localZ += m;
     }
     s_z[lid] = localZ;
     __syncthreads();
@@ -3589,11 +3683,16 @@ __global__ void prod_loss_and_logit_grad_tg(
 
     /* Exact global C^1 adjoint of sum-of-token surprisals (bit-identical to `unison_v2_lean logit-grad`) */
     for (uint32_t v = lid; v < V; v += 256U) {
+        uint64_t m = dlogits[base + v];
+        if (v != target && m == 0ULL) continue;
+        uint64_t p_mag = round_div_q24_with_recip(m, zQ40, inv_z, err_flags);
+        if (v != target && p_mag == 0ULL) {
+            dlogits[base + v] = 0ULL;
+            continue;
+        }
         uint64_t q = 0ULL;
         uint64_t r = 0ULL;
         gap_from_ceil(M, logits[base + v], &q, &r, err_flags);
-        uint64_t m = psi_f_q40(q, r, err_flags);
-        uint64_t p_mag = round_div_q24_with_recip(m, zQ40, inv_z, err_flags);
         uint64_t rho = rho_dyadic_mag(r, err_flags);
         if (v == target) {
             uint64_t diff = (p_mag < UNISON_UNIT) ? (UNISON_UNIT - p_mag) : 0ULL;
@@ -5482,7 +5581,7 @@ __global__ void prod_pos16_col_max_bitlen(
     }
 }
 
-/* Fused 32x32 coalesced transpose + planar u8 pack + exact sumX[R] (per_row=0 or 1; sumX must be zeroed!) */
+/* Fused 128x32 (4x 32x32 strips) coalesced transpose + planar u8 pack + exact sumX[R] (4x fewer atomics!) */
 __global__ void prod_pos16_pack_trans_u8(
     const uint64_t *X, /* [C, R] */
     const uint32_t *meta, /* [1] if per_row==0 else [R] */
@@ -5501,43 +5600,49 @@ __global__ void prod_pos16_pack_trans_u8(
     uint32_t lsh = 0U, rsh = 0U;
     pos16_shifts_from_bitlen(bl, lsh, rsh);
 
-    __shared__ uint16_t sT[32][33];
-    #pragma unroll
-    for (uint32_t p = 0U; p < 4U; ++p) {
-        uint32_t lc = ty + p * 8U;
-        uint32_t gc = blockIdx.x * 32U + lc;
-        sT[lc][tx] = (gc < C && gr < R)
-            ? pos16_encode_word(X[(uint64_t)gc * (uint64_t)R + gr], lsh, rsh, err_flags)
-            : (uint16_t)POS16_H;
-    }
-    __syncthreads();
-
     uint32_t tid = ty * 32U + tx;
     uint32_t lr = tid >> 3U;   /* 0..31 */
     uint32_t col4 = tid & 7U;  /* 0..7  */
     uint32_t out_r = blockIdx.y * 32U + lr;
-    uint32_t out_c4 = (blockIdx.x << 3U) + col4;
-    uint16_t u0 = sT[col4 * 4U + 0U][lr];
-    uint16_t u1 = sT[col4 * 4U + 1U][lr];
-    uint16_t u2 = sT[col4 * 4U + 2U][lr];
-    uint16_t u3 = sT[col4 * 4U + 3U][lr];
-    if (out_r < R && out_c4 < C4) {
-        uint64_t dst = (uint64_t)out_r * (uint64_t)C4 + (uint64_t)out_c4;
-        X_T_hi[dst] = pack4_u8(u0 >> 8U, u1 >> 8U, u2 >> 8U, u3 >> 8U);
-        X_T_lo[dst] = pack4_u8(u0, u1, u2, u3);
+    uint32_t s_row = 0U;
+    uint32_t base_tile = blockIdx.x * 4U;
+
+    __shared__ uint16_t sT[32][33];
+    for (uint32_t kt = 0U; kt < 4U; ++kt) {
+        uint32_t c_tile = base_tile + kt;
+        if ((c_tile << 5U) >= C_pad) break;
+        #pragma unroll
+        for (uint32_t p = 0U; p < 4U; ++p) {
+            uint32_t lc = ty + p * 8U;
+            uint32_t gc = (c_tile << 5U) + lc;
+            sT[lc][tx] = (gc < C && gr < R)
+                ? pos16_encode_word(X[(uint64_t)gc * (uint64_t)R + gr], lsh, rsh, err_flags)
+                : (uint16_t)POS16_H;
+        }
+        __syncthreads();
+
+        uint32_t out_c4 = (c_tile << 3U) + col4;
+        uint16_t u0 = sT[col4 * 4U + 0U][lr];
+        uint16_t u1 = sT[col4 * 4U + 1U][lr];
+        uint16_t u2 = sT[col4 * 4U + 2U][lr];
+        uint16_t u3 = sT[col4 * 4U + 3U][lr];
+        if (out_r < R && out_c4 < C4) {
+            uint64_t dst = (uint64_t)out_r * (uint64_t)C4 + (uint64_t)out_c4;
+            X_T_hi[dst] = pack4_u8(u0 >> 8U, u1 >> 8U, u2 >> 8U, u3 >> 8U);
+            X_T_lo[dst] = pack4_u8(u0, u1, u2, u3);
+            s_row += (uint32_t)u0 + (uint32_t)u1 + (uint32_t)u2 + (uint32_t)u3;
+        }
+        __syncthreads();
     }
-    uint32_t s4 = (out_r < R && out_c4 < C4)
-        ? ((uint32_t)u0 + (uint32_t)u1 + (uint32_t)u2 + (uint32_t)u3)
-        : 0U;
-    s4 += __shfl_xor_sync(0xFFFFFFFFU, s4, 4U);
-    s4 += __shfl_xor_sync(0xFFFFFFFFU, s4, 2U);
-    s4 += __shfl_xor_sync(0xFFFFFFFFU, s4, 1U);
+    s_row += __shfl_xor_sync(0xFFFFFFFFU, s_row, 4U);
+    s_row += __shfl_xor_sync(0xFFFFFFFFU, s_row, 2U);
+    s_row += __shfl_xor_sync(0xFFFFFFFFU, s_row, 1U);
     if (col4 == 0U && out_r < R) {
-        atomicAdd(&sumX[out_r], s4);
+        atomicAdd(&sumX[out_r], s_row);
     }
 }
 
-/* 128x64 planar u8x8 Tensor Core GEMM (256 threads = 8 warps in 4x2 grid, 32x32/warp, 12 KiB SMEM) */
+/* 128x64 double-buffered planar u8x8 Tensor Core GEMM (256 threads = 8 warps, 24 KiB SMEM, 1 barrier/tile) */
 template <bool SINGLE_CHUNK>
 __global__ void prod_gemm_nt_pos16_mma128(
     const uint32_t *A_hi, /* [M, K_pad/4] */
@@ -5570,10 +5675,10 @@ __global__ void prod_gemm_nt_pos16_mma128(
     uint32_t c_lo = t_in_g ^ (group & 4U);
     uint32_t c_hi = (t_in_g + 4U) ^ (group & 4U);
 
-    __shared__ uint32_t sA_hi[128][8];
-    __shared__ uint32_t sA_lo[128][8];
-    __shared__ uint32_t sB_hi[64][8];
-    __shared__ uint32_t sB_lo[64][8];
+    __shared__ uint32_t sA_hi[2][128][8];
+    __shared__ uint32_t sA_lo[2][128][8];
+    __shared__ uint32_t sB_hi[2][64][8];
+    __shared__ uint32_t sB_lo[2][64][8];
 
     uint64_t acc_multi[SINGLE_CHUNK ? 1 : 2][SINGLE_CHUNK ? 1 : 4][SINGLE_CHUNK ? 1 : 4];
     if (!SINGLE_CHUNK) {
@@ -5602,21 +5707,21 @@ __global__ void prod_gemm_nt_pos16_mma128(
                 }
             }
         }
-
-        for (uint32_t tt = chunk; tt < chunk_end; tt += 32U) {
-            uint32_t t4 = (tt >> 2U) + load_col4;
+        if (chunk < chunk_end) {
+            /* Stage 0 prologue load */
+            uint32_t t4_0 = (chunk >> 2U) + load_col4;
             #pragma unroll
             for (uint32_t p = 0U; p < 4U; ++p) {
                 uint32_t ry = load_row0 + p * 32U;
                 uint32_t sw = load_col4 ^ (ry & 4U);
                 uint32_t gm = blockIdx.y * 128U + ry;
                 if (gm < M) {
-                    uint64_t idxA = (uint64_t)gm * (uint64_t)K4 + (uint64_t)t4;
-                    sA_hi[ry][sw] = A_hi[idxA];
-                    sA_lo[ry][sw] = A_lo[idxA];
+                    uint64_t idxA = (uint64_t)gm * (uint64_t)K4 + (uint64_t)t4_0;
+                    sA_hi[0][ry][sw] = A_hi[idxA];
+                    sA_lo[0][ry][sw] = A_lo[idxA];
                 } else {
-                    sA_hi[ry][sw] = POS16_H_HI4;
-                    sA_lo[ry][sw] = 0U;
+                    sA_hi[0][ry][sw] = POS16_H_HI4;
+                    sA_lo[0][ry][sw] = 0U;
                 }
             }
             #pragma unroll
@@ -5625,59 +5730,103 @@ __global__ void prod_gemm_nt_pos16_mma128(
                 uint32_t sw = load_col4 ^ (ry & 4U);
                 uint32_t gn = blockIdx.x * 64U + ry;
                 if (gn < N) {
-                    uint64_t idxB = (uint64_t)gn * (uint64_t)K4 + (uint64_t)t4;
-                    sB_hi[ry][sw] = B_hi[idxB];
-                    sB_lo[ry][sw] = B_lo[idxB];
+                    uint64_t idxB = (uint64_t)gn * (uint64_t)K4 + (uint64_t)t4_0;
+                    sB_hi[0][ry][sw] = B_hi[idxB];
+                    sB_lo[0][ry][sw] = B_lo[idxB];
                 } else {
-                    sB_hi[ry][sw] = POS16_H_HI4;
-                    sB_lo[ry][sw] = 0U;
+                    sB_hi[0][ry][sw] = POS16_H_HI4;
+                    sB_lo[0][ry][sw] = 0U;
                 }
             }
             __syncthreads();
 
-            uint32_t ah[2][4], al[2][4], bh[4][2], bl[4][2];
-            #pragma unroll
-            for (uint32_t mi = 0U; mi < 2U; ++mi) {
-                uint32_t r0 = warp_m + mi * 16U + group;
-                uint32_t r1 = r0 + 8U;
-                ah[mi][0] = sA_hi[r0][c_lo]; ah[mi][1] = sA_hi[r1][c_lo];
-                ah[mi][2] = sA_hi[r0][c_hi]; ah[mi][3] = sA_hi[r1][c_hi];
-                al[mi][0] = sA_lo[r0][c_lo]; al[mi][1] = sA_lo[r1][c_lo];
-                al[mi][2] = sA_lo[r0][c_hi]; al[mi][3] = sA_lo[r1][c_hi];
-            }
-            #pragma unroll
-            for (uint32_t nj = 0U; nj < 4U; ++nj) {
-                uint32_t cn = warp_n + nj * 8U + group;
-                bh[nj][0] = sB_hi[cn][c_lo]; bh[nj][1] = sB_hi[cn][c_hi];
-                bl[nj][0] = sB_lo[cn][c_lo]; bl[nj][1] = sB_lo[cn][c_hi];
-            }
-            #pragma unroll
-            for (uint32_t mi = 0U; mi < 2U; ++mi) {
-                #pragma unroll
-                for (uint32_t nj = 0U; nj < 4U; ++nj) {
-                    mma_m16n8k32_u8(
-                        hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3],
-                        ah[mi][0], ah[mi][1], ah[mi][2], ah[mi][3],
-                        bh[nj][0], bh[nj][1],
-                        hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3]);
-                    mma_m16n8k32_u8(
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
-                        ah[mi][0], ah[mi][1], ah[mi][2], ah[mi][3],
-                        bl[nj][0], bl[nj][1],
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
-                    mma_m16n8k32_u8(
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
-                        al[mi][0], al[mi][1], al[mi][2], al[mi][3],
-                        bh[nj][0], bh[nj][1],
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
-                    mma_m16n8k32_u8(
-                        ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3],
-                        al[mi][0], al[mi][1], al[mi][2], al[mi][3],
-                        bl[nj][0], bl[nj][1],
-                        ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3]);
+            uint32_t stage = 0U;
+            for (uint32_t tt = chunk; tt < chunk_end; tt += 32U) {
+                uint32_t next_tt = tt + 32U;
+                bool has_next = (next_tt < chunk_end);
+                uint32_t pA_h[4], pA_l[4], pB_h[2], pB_l[2];
+                if (has_next) {
+                    uint32_t nt4 = (next_tt >> 2U) + load_col4;
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 4U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t gm = blockIdx.y * 128U + ry;
+                        if (gm < M) {
+                            uint64_t idxA = (uint64_t)gm * (uint64_t)K4 + (uint64_t)nt4;
+                            pA_h[p] = A_hi[idxA];
+                            pA_l[p] = A_lo[idxA];
+                        } else {
+                            pA_h[p] = POS16_H_HI4;
+                            pA_l[p] = 0U;
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 2U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t gn = blockIdx.x * 64U + ry;
+                        if (gn < N) {
+                            uint64_t idxB = (uint64_t)gn * (uint64_t)K4 + (uint64_t)nt4;
+                            pB_h[p] = B_hi[idxB];
+                            pB_l[p] = B_lo[idxB];
+                        } else {
+                            pB_h[p] = POS16_H_HI4;
+                            pB_l[p] = 0U;
+                        }
+                    }
                 }
+
+                #pragma unroll
+                for (uint32_t mi = 0U; mi < 2U; ++mi) {
+                    uint32_t r0 = warp_m + mi * 16U + group;
+                    uint32_t r1 = r0 + 8U;
+                    uint32_t ah0 = sA_hi[stage][r0][c_lo], ah1 = sA_hi[stage][r1][c_lo];
+                    uint32_t ah2 = sA_hi[stage][r0][c_hi], ah3 = sA_hi[stage][r1][c_hi];
+                    uint32_t al0 = sA_lo[stage][r0][c_lo], al1 = sA_lo[stage][r1][c_lo];
+                    uint32_t al2 = sA_lo[stage][r0][c_hi], al3 = sA_lo[stage][r1][c_hi];
+                    #pragma unroll
+                    for (uint32_t nj = 0U; nj < 4U; ++nj) {
+                        uint32_t cn = warp_n + nj * 8U + group;
+                        uint32_t bh0 = sB_hi[stage][cn][c_lo], bh1 = sB_hi[stage][cn][c_hi];
+                        uint32_t bl0 = sB_lo[stage][cn][c_lo], bl1 = sB_lo[stage][cn][c_hi];
+                        mma_m16n8k32_u8(
+                            hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3],
+                            ah0, ah1, ah2, ah3, bh0, bh1,
+                            hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3]);
+                        mma_m16n8k32_u8(
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
+                            ah0, ah1, ah2, ah3, bl0, bl1,
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
+                        mma_m16n8k32_u8(
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
+                            al0, al1, al2, al3, bh0, bh1,
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
+                        mma_m16n8k32_u8(
+                            ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3],
+                            al0, al1, al2, al3, bl0, bl1,
+                            ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3]);
+                    }
+                }
+
+                uint32_t next_stage = stage ^ 1U;
+                if (has_next) {
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 4U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t sw = load_col4 ^ (ry & 4U);
+                        sA_hi[next_stage][ry][sw] = pA_h[p];
+                        sA_lo[next_stage][ry][sw] = pA_l[p];
+                    }
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 2U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t sw = load_col4 ^ (ry & 4U);
+                        sB_hi[next_stage][ry][sw] = pB_h[p];
+                        sB_lo[next_stage][ry][sw] = pB_l[p];
+                    }
+                }
+                __syncthreads();
+                stage = next_stage;
             }
-            __syncthreads();
         }
 
         if (!SINGLE_CHUNK) {
@@ -5753,10 +5902,10 @@ __global__ void prod_gemm_nt_pos16_splitk_mma128(
     uint32_t c_lo = t_in_g ^ (group & 4U);
     uint32_t c_hi = (t_in_g + 4U) ^ (group & 4U);
 
-    __shared__ uint32_t sA_hi[128][8];
-    __shared__ uint32_t sA_lo[128][8];
-    __shared__ uint32_t sB_hi[64][8];
-    __shared__ uint32_t sB_lo[64][8];
+    __shared__ uint32_t sA_hi[2][128][8];
+    __shared__ uint32_t sA_lo[2][128][8];
+    __shared__ uint32_t sB_hi[2][64][8];
+    __shared__ uint32_t sB_lo[2][64][8];
 
     uint64_t acc[2][4][4];
     #pragma unroll
@@ -5778,18 +5927,18 @@ __global__ void prod_gemm_nt_pos16_splitk_mma128(
                     hh[mi][nj][q] = 0U; mid[mi][nj][q] = 0U; ll[mi][nj][q] = 0U;
                 }
 
-        for (uint32_t ti = cbeg; ti < cend; ++ti) {
-            uint32_t t4 = (ti << 3U) + load_col4;
+        if (cbeg < cend) {
+            uint32_t t4_0 = (cbeg << 3U) + load_col4;
             #pragma unroll
             for (uint32_t p = 0U; p < 4U; ++p) {
                 uint32_t ry = load_row0 + p * 32U;
                 uint32_t sw = load_col4 ^ (ry & 4U);
                 uint32_t gm = blockIdx.y * 128U + ry;
                 if (gm < M) {
-                    uint64_t idxA = (uint64_t)gm * (uint64_t)K4 + (uint64_t)t4;
-                    sA_hi[ry][sw] = A_hi[idxA]; sA_lo[ry][sw] = A_lo[idxA];
+                    uint64_t idxA = (uint64_t)gm * (uint64_t)K4 + (uint64_t)t4_0;
+                    sA_hi[0][ry][sw] = A_hi[idxA]; sA_lo[0][ry][sw] = A_lo[idxA];
                 } else {
-                    sA_hi[ry][sw] = POS16_H_HI4; sA_lo[ry][sw] = 0U;
+                    sA_hi[0][ry][sw] = POS16_H_HI4; sA_lo[0][ry][sw] = 0U;
                 }
             }
             #pragma unroll
@@ -5798,57 +5947,97 @@ __global__ void prod_gemm_nt_pos16_splitk_mma128(
                 uint32_t sw = load_col4 ^ (ry & 4U);
                 uint32_t gn = blockIdx.x * 64U + ry;
                 if (gn < N) {
-                    uint64_t idxB = (uint64_t)gn * (uint64_t)K4 + (uint64_t)t4;
-                    sB_hi[ry][sw] = B_hi[idxB]; sB_lo[ry][sw] = B_lo[idxB];
+                    uint64_t idxB = (uint64_t)gn * (uint64_t)K4 + (uint64_t)t4_0;
+                    sB_hi[0][ry][sw] = B_hi[idxB]; sB_lo[0][ry][sw] = B_lo[idxB];
                 } else {
-                    sB_hi[ry][sw] = POS16_H_HI4; sB_lo[ry][sw] = 0U;
+                    sB_hi[0][ry][sw] = POS16_H_HI4; sB_lo[0][ry][sw] = 0U;
                 }
             }
             __syncthreads();
 
-            uint32_t ah[2][4], al[2][4], bh[4][2], bl[4][2];
-            #pragma unroll
-            for (uint32_t mi = 0U; mi < 2U; ++mi) {
-                uint32_t r0 = warp_m + mi * 16U + group;
-                uint32_t r1 = r0 + 8U;
-                ah[mi][0] = sA_hi[r0][c_lo]; ah[mi][1] = sA_hi[r1][c_lo];
-                ah[mi][2] = sA_hi[r0][c_hi]; ah[mi][3] = sA_hi[r1][c_hi];
-                al[mi][0] = sA_lo[r0][c_lo]; al[mi][1] = sA_lo[r1][c_lo];
-                al[mi][2] = sA_lo[r0][c_hi]; al[mi][3] = sA_lo[r1][c_hi];
-            }
-            #pragma unroll
-            for (uint32_t nj = 0U; nj < 4U; ++nj) {
-                uint32_t cn = warp_n + nj * 8U + group;
-                bh[nj][0] = sB_hi[cn][c_lo]; bh[nj][1] = sB_hi[cn][c_hi];
-                bl[nj][0] = sB_lo[cn][c_lo]; bl[nj][1] = sB_lo[cn][c_hi];
-            }
-            #pragma unroll
-            for (uint32_t mi = 0U; mi < 2U; ++mi) {
-                #pragma unroll
-                for (uint32_t nj = 0U; nj < 4U; ++nj) {
-                    mma_m16n8k32_u8(
-                        hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3],
-                        ah[mi][0], ah[mi][1], ah[mi][2], ah[mi][3],
-                        bh[nj][0], bh[nj][1],
-                        hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3]);
-                    mma_m16n8k32_u8(
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
-                        ah[mi][0], ah[mi][1], ah[mi][2], ah[mi][3],
-                        bl[nj][0], bl[nj][1],
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
-                    mma_m16n8k32_u8(
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
-                        al[mi][0], al[mi][1], al[mi][2], al[mi][3],
-                        bh[nj][0], bh[nj][1],
-                        mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
-                    mma_m16n8k32_u8(
-                        ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3],
-                        al[mi][0], al[mi][1], al[mi][2], al[mi][3],
-                        bl[nj][0], bl[nj][1],
-                        ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3]);
+            uint32_t stage = 0U;
+            for (uint32_t ti = cbeg; ti < cend; ++ti) {
+                uint32_t next_ti = ti + 1U;
+                bool has_next = (next_ti < cend);
+                uint32_t pA_h[4], pA_l[4], pB_h[2], pB_l[2];
+                if (has_next) {
+                    uint32_t nt4 = (next_ti << 3U) + load_col4;
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 4U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t gm = blockIdx.y * 128U + ry;
+                        if (gm < M) {
+                            uint64_t idxA = (uint64_t)gm * (uint64_t)K4 + (uint64_t)nt4;
+                            pA_h[p] = A_hi[idxA]; pA_l[p] = A_lo[idxA];
+                        } else {
+                            pA_h[p] = POS16_H_HI4; pA_l[p] = 0U;
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 2U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t gn = blockIdx.x * 64U + ry;
+                        if (gn < N) {
+                            uint64_t idxB = (uint64_t)gn * (uint64_t)K4 + (uint64_t)nt4;
+                            pB_h[p] = B_hi[idxB]; pB_l[p] = B_lo[idxB];
+                        } else {
+                            pB_h[p] = POS16_H_HI4; pB_l[p] = 0U;
+                        }
+                    }
                 }
+
+                #pragma unroll
+                for (uint32_t mi = 0U; mi < 2U; ++mi) {
+                    uint32_t r0 = warp_m + mi * 16U + group;
+                    uint32_t r1 = r0 + 8U;
+                    uint32_t ah0 = sA_hi[stage][r0][c_lo], ah1 = sA_hi[stage][r1][c_lo];
+                    uint32_t ah2 = sA_hi[stage][r0][c_hi], ah3 = sA_hi[stage][r1][c_hi];
+                    uint32_t al0 = sA_lo[stage][r0][c_lo], al1 = sA_lo[stage][r1][c_lo];
+                    uint32_t al2 = sA_lo[stage][r0][c_hi], al3 = sA_lo[stage][r1][c_hi];
+                    #pragma unroll
+                    for (uint32_t nj = 0U; nj < 4U; ++nj) {
+                        uint32_t cn = warp_n + nj * 8U + group;
+                        uint32_t bh0 = sB_hi[stage][cn][c_lo], bh1 = sB_hi[stage][cn][c_hi];
+                        uint32_t bl0 = sB_lo[stage][cn][c_lo], bl1 = sB_lo[stage][cn][c_hi];
+                        mma_m16n8k32_u8(
+                            hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3],
+                            ah0, ah1, ah2, ah3, bh0, bh1,
+                            hh[mi][nj][0], hh[mi][nj][1], hh[mi][nj][2], hh[mi][nj][3]);
+                        mma_m16n8k32_u8(
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
+                            ah0, ah1, ah2, ah3, bl0, bl1,
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
+                        mma_m16n8k32_u8(
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3],
+                            al0, al1, al2, al3, bh0, bh1,
+                            mid[mi][nj][0], mid[mi][nj][1], mid[mi][nj][2], mid[mi][nj][3]);
+                        mma_m16n8k32_u8(
+                            ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3],
+                            al0, al1, al2, al3, bl0, bl1,
+                            ll[mi][nj][0], ll[mi][nj][1], ll[mi][nj][2], ll[mi][nj][3]);
+                    }
+                }
+
+                uint32_t next_stage = stage ^ 1U;
+                if (has_next) {
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 4U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t sw = load_col4 ^ (ry & 4U);
+                        sA_hi[next_stage][ry][sw] = pA_h[p];
+                        sA_lo[next_stage][ry][sw] = pA_l[p];
+                    }
+                    #pragma unroll
+                    for (uint32_t p = 0U; p < 2U; ++p) {
+                        uint32_t ry = load_row0 + p * 32U;
+                        uint32_t sw = load_col4 ^ (ry & 4U);
+                        sB_hi[next_stage][ry][sw] = pB_h[p];
+                        sB_lo[next_stage][ry][sw] = pB_l[p];
+                    }
+                }
+                __syncthreads();
+                stage = next_stage;
             }
-            __syncthreads();
         }
         #pragma unroll
         for (uint32_t mi = 0U; mi < 2U; ++mi)

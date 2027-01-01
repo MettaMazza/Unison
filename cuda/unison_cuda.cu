@@ -802,12 +802,12 @@ static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R,
     bool use_planar = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && dstHi != nullptr && dstLo != nullptr);
     if (use_planar) {
         uint32_t z_meta = (per_row != 0U) ? R : 4U;
-        prod_zero_u32<<<dim3(ceil_div_u32(z_meta, 256U), 1U, 1U), dim3(256U, 1U, 1U)>>>(meta, make_cfg6(z_meta));
-        prod_zero_u32<<<dim3(ceil_div_u32(R, 256U), 1U, 1U), dim3(256U, 1U, 1U)>>>(dstSum, make_cfg6(R));
+        cudaMemsetAsync(meta, 0, (size_t)z_meta * sizeof(uint32_t), 0);
+        cudaMemsetAsync(dstSum, 0, (size_t)R * sizeof(uint32_t), 0);
         if (per_row != 0U) {
             uint32_t gy_c = (C + 255U) / 256U;
             if (gy_c == 0U) gy_c = 1U;
-            if (gy_c > 16U) gy_c = 16U;
+            if (gy_c > 32U) gy_c = 32U;
             prod_pos16_col_max_bitlen<<<dim3(ceil_div_u32(R, 32U), gy_c, 1U), dim3(32U, 8U, 1U)>>>(
                 X, meta, make_cfg6(R, C), ctx->err_buf);
         } else {
@@ -818,7 +818,7 @@ static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R,
             prod_pos16_max_bitlen<<<dim3(n_tg, 1U, 1U), dim3(256U, 1U, 1U)>>>(
                 X, meta, make_cfg6(total), ctx->err_buf);
         }
-        prod_pos16_pack_trans_u8<<<dim3(C_pad / 32U, ceil_div_u32(R, 32U), 1U), dim3(32U, 8U, 1U)>>>(
+        prod_pos16_pack_trans_u8<<<dim3(ceil_div_u32(C_pad, 128U), ceil_div_u32(R, 32U), 1U), dim3(32U, 8U, 1U)>>>(
             X, meta, dstHi, dstLo, dstSum, make_cfg6(R, C, C_pad, per_row), ctx->err_buf);
         prof_end(ctx, tp, &ctx->p_pack_ns);
         return;
@@ -846,8 +846,8 @@ static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32
     uint32_t S = 1U;
     if (allow_splitk != 0U && ctx->pos_part != nullptr && (size_t)M * (size_t)N * 8U <= ctx->pos_part_cap) {
         uint32_t tiles = gx * gy;
-        if (tiles <= 256U && K_pad >= 256U) S = 8U;
-        else if (tiles <= 1024U && K_pad >= 256U) S = 4U;
+        if (tiles <= 128U && K_pad >= 256U) S = 4U;
+        else if (tiles <= 256U && K_pad >= 256U) S = 2U;
     }
     if (S > 1U) {
         if (use_mma128) {
