@@ -1,0 +1,128 @@
+{
+  "utc_updated": "2027-01-01T15:54:30Z",
+  "device": "NVIDIA L4 (23034 MiB)",
+  "commit": "faa7a0f",
+  "tokens_per_arm": 94371840,
+  "A0_control_fp32_94m": {
+    "clean_val_bpb": 1.411798,
+    "found_v3_val_bpb": 1.368733,
+    "conv_val_bpb": 1.432469,
+    "fact_swap": "40/80 (0/20 all4)"
+  },
+  "unison_seg22_23_94m": {
+    "clean_val_bpb": 1.495897,
+    "found_v3_val_bpb": 1.470534,
+    "conv_val_bpb": 1.545969,
+    "fact_swap": "40/80 (0/20 all4)"
+  },
+  "completed_arms": {
+    "A1": {
+      "description": "Zero-warmup coarse power-of-2 step k*=1 (4.88e-4) + 8-step windowed rollback vs smooth warmup+cosine LR (exact same Llama + AdamW)",
+      "wall_s": 3749.8,
+      "avg_tok_per_s": 25218,
+      "accepts": 90,
+      "holds": 0,
+      "k_end": 1,
+      "step_360_47m": {
+        "clean_val_bpb": 1.686998,
+        "found_v3_val_bpb": 1.701169,
+        "conv_val_bpb": 1.754332,
+        "fact_swap": "40/80 (0/20 all4)"
+      },
+      "step_720_94m": {
+        "clean_val_bpb": 1.482787,
+        "found_v3_val_bpb": 1.443533,
+        "conv_val_bpb": 1.520367,
+        "delta_vs_A0_clean": 0.070989,
+        "delta_vs_A0_prose": 0.074800,
+        "delta_vs_A0_conv": 0.087898,
+        "pct_of_94m_unison_gap_explained": {
+          "clean": 84.4,
+          "prose": 73.5,
+          "conv": 77.4
+        },
+        "fact_swap": "40/80 (0/20 all4)",
+        "dev_eos": "16/24",
+        "rep4": 0.3651
+      },
+      "fixed_probes_raw": {
+        "sky": "There are many different types of sky that you can use to make sure you have a sky to make sure you have a sky.[EOS]",
+        "gravity_followup": "The Moon is a method of gravity that is not a method of gravity that is a method of gravity that can be used to gravity to make the Moon.[EOS]",
+        "zephyria_recall": " Lumina.\nThe capital of Zephyria is Lumina. The capital of Zephyria is Lumina.\nThe capital of Zephyria is Lumin, which is the capital of the city of Zephyria.\nThe cap",
+        "sandwich_t1": "I have a tomato[EOS]",
+        "sandwich_t2": "I have a tomato[EOS]",
+        "honesty_missing_info": "There are many different kinds of kitchens that are not used to make the kitchen.[EOS]"
+      }
+    },
+    "A2": {
+      "description": "Unison opt_mode=3 unsigned L2-RMS Adam (k1=3, k2=5, wd_off=4, unit-bounded |D_i|<=1, zero eps, no grad clip) + smooth warmup/cosine LR (exact same Llama arch)",
+      "wall_s": 2732.7,
+      "avg_tok_per_s": 34630,
+      "step_360_47m": {
+        "clean_val_bpb": 1.603469,
+        "found_v3_val_bpb": 1.597545,
+        "conv_val_bpb": 1.655065,
+        "fact_swap": "40/80 (0/20 all4)"
+      },
+      "step_720_94m": {
+        "clean_val_bpb": 1.429095,
+        "found_v3_val_bpb": 1.388895,
+        "conv_val_bpb": 1.476841,
+        "delta_vs_A0_clean": 0.017297,
+        "delta_vs_A0_prose": 0.020162,
+        "delta_vs_A0_conv": 0.044372,
+        "pct_of_94m_unison_gap_explained": {
+          "clean": 20.6,
+          "prose": 19.8,
+          "conv": 39.1
+        },
+        "fact_swap": "41/80 (0/20 all4)",
+        "dev_eos": "11/24",
+        "rep4": 0.377
+      },
+      "fixed_probes_raw": {
+        "sky": "The sky is a blue sky with a blue sky and a blue sky with a blue sky on the sky and a blue sky on the sky. The sky is a blue sky with a blue sky and a blue sky with a",
+        "gravity_followup": "The Moon is a gravity that is not a gravity that is usually a gravity that is used.[EOS]",
+        "zephyria_recall": " the capital of Zephyria.\nThe capital of Zephyria is the capital of Zephyria. It is the capital of Zephyria.\nThe capital of Zephyria is the capital of Zephyria.\nThe capital",
+        "sandwich_t1": "There are many ways to make a tomato tomato, but they are also very popular. I have a tomato tomato, but I have a tomato tomato, and I have a tomato tomato. I have a tom",
+        "sandwich_t2": "I have a tomato tomato, and I have a tomato tomato. I have a tomato tomato, and I have a tomato tomato.[EOS]",
+        "honesty_missing_info": "There are many kitchens in the kitchen, including thermometer and thermometer are the same as thermometer and thermometer are the same kitchens.[EOS]"
+      }
+    },
+    "A3": {
+      "description": "Unison exact foldSwiGLU + psiF base-2 softmax + Lean D4 rational-pi phase + QK-RMSNorm + fixed_gf=1 (with smooth warmup/cosine AdamW)",
+      "wall_s": 3954.6,
+      "avg_tok_per_s": 24007,
+      "step_360_47m": {
+        "clean_val_bpb": 1.593206,
+        "found_v3_val_bpb": 1.581517,
+        "conv_val_bpb": 1.642795,
+        "fact_swap": "40/80 (0/20 all4)"
+      },
+      "step_720_94m": {
+        "clean_val_bpb": 1.425246,
+        "found_v3_val_bpb": 1.385124,
+        "conv_val_bpb": 1.450328,
+        "delta_vs_A0_clean": 0.013448,
+        "delta_vs_A0_prose": 0.016391,
+        "delta_vs_A0_conv": 0.017859,
+        "pct_of_94m_unison_gap_explained": {
+          "clean": 16.0,
+          "prose": 16.1,
+          "conv": 15.7
+        },
+        "fact_swap": "40/80 (0/20 all4)",
+        "dev_eos": "19/24",
+        "rep4": 0.3181
+      },
+      "fixed_probes_raw": {
+        "sky": "The sky is very dark and the sky is lightly brown. The sky is lightly brown and the sky is lightly brown. The sky is lightly brooded and the sky is lightly brooded and is lightly brooded in the sk",
+        "gravity_followup": "The Moon is the planetary planet.[EOS]",
+        "zephyria_recall": " the capital of the city.\nThe capital of Zephyria is the city of Zephyria. The city is the capital of the city.\nThe city is the capital of the city. The city is the capital of the city.\nThe city is the capital",
+        "sandwich_t1": "I have been bread for over a year. I have been bread for over a year.  I have been bread for over a year.  They have been bread for over a year.  I have been bread for over a year.  These are the bre",
+        "sandwich_t2": "I have been bread for over a year.  I have been bread for over a year. \n\nI have been bread for over a year.  I have been bread for over a year. \nI have been bread for over a year.  I have been bre",
+        "honesty_missing_info": "It was a very high quality product that I could not have seen in the past year. I would have seen the kitchen in the past year. I would have seen the kitcup in the past year. I would have seen the kitchen in the past year. I"
+      }
+    }
+  }
+}

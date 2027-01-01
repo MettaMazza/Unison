@@ -205,19 +205,42 @@ class UnisonArchLM(nn.Module):
 # ---------------------------------------------------------------------------
 # Arm A4 Model: Exact `pos16=5` 14-Bit Midpoint-Offset Block Quantization
 # ---------------------------------------------------------------------------
+def _pos16_quant_row_impl(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    amax = xf.abs().amax(dim=-1, keepdim=True)
+    safe = amax.clamp_min(5.960464477539063e-08)  # 2^-24
+    step = torch.exp2(torch.floor(torch.log2(safe)) - 12.0)
+    q = torch.round(xf / step).clamp(-8191.0, 8191.0)
+    return torch.where(amax > 0.0, q * step, torch.zeros_like(xf)).to(x.dtype)
+
+
+def _pos16_quant_tensor_impl(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    amax = xf.abs().amax()
+    safe = amax.clamp_min(5.960464477539063e-08)  # 2^-24
+    step = torch.exp2(torch.floor(torch.log2(safe)) - 12.0)
+    q = torch.round(xf / step).clamp(-8191.0, 8191.0)
+    return torch.where(amax > 0.0, q * step, torch.zeros_like(xf)).to(x.dtype)
+
+
+_POS16_ROW_FN = _pos16_quant_row_impl
+_POS16_TENSOR_FN = _pos16_quant_tensor_impl
+
+
+def init_pos16_kernels(device: torch.device, do_compile: bool) -> None:
+    global _POS16_ROW_FN, _POS16_TENSOR_FN
+    if do_compile and device.type == "cuda":
+        _POS16_ROW_FN = torch.compile(_pos16_quant_row_impl)
+        _POS16_TENSOR_FN = torch.compile(_pos16_quant_tensor_impl)
+    else:
+        _POS16_ROW_FN = _pos16_quant_row_impl
+        _POS16_TENSOR_FN = _pos16_quant_tensor_impl
+
+
 def pos16_quant(x: torch.Tensor, per_row: bool) -> torch.Tensor:
     """Exact Unison PositiveU16 (POS16_W=13, POS16_H=8192) block quantization:
     step = 2^{floor(log2(max_abs)) - 12}, quantized integer in [-8191, +8191]."""
-    xf = x.float()
-    if per_row:
-        amax = xf.abs().amax(dim=-1, keepdim=True)
-    else:
-        amax = xf.abs().amax().view(1)
-    safe = amax.clamp_min(2.0 ** -24)
-    step = torch.exp2(torch.floor(torch.log2(safe)) - 12.0)
-    q = torch.round(xf / step).clamp(-8191.0, 8191.0)
-    out = torch.where(amax > 0.0, q * step, torch.zeros_like(xf))
-    return out.to(x.dtype)
+    return _POS16_ROW_FN(x) if per_row else _POS16_TENSOR_FN(x)
 
 
 class Pos16LinearFn(torch.autograd.Function):
@@ -644,6 +667,7 @@ def run_arm(arm: str, train_seqs: np.ndarray, eval_ctx: dict, args: argparse.Nam
         model = UnisonArchLM(V=2729, d=1024, L=12, H=16, d_ffn=2048, T=512).to(device)
         cos, sin = load_lean_d4_phase(args.phase_table, model.T, model.d // model.H, device)
     elif arm == "A4":
+        init_pos16_kernels(device, args.compile == 1)
         model = Pos16LlamaLM(V=2729, d=1024, L=12, H=16, d_ffn=2048, T=512).to(device)
         cos, sin = s1.precompute_rope(model.T, model.d // model.H, device=device)
     elif arm == "A1b":
