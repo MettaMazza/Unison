@@ -1371,6 +1371,34 @@ static void apply_candidate_step(CudaCtx *ctx, ModelBuffers *mb, uint64_t *W_dst
     sync_and_check("apply_candidate_step");
 }
 
+/* Exact zero-axiom `UnisonV2.Core.CosineSchedule.dyadicScheduleQ` in pure unsigned arithmetic */
+static uint32_t dyadic_hermite_schedule_q24(uint32_t eta_min, uint32_t eta_max,
+                                            uint32_t warmup_steps, uint32_t total_steps, uint32_t t) {
+    if (eta_max <= eta_min) return eta_min;
+    uint64_t span = (uint64_t)(eta_max - eta_min);
+    if (t < warmup_steps) {
+        return eta_min + (uint32_t)(((__uint128_t)span * (__uint128_t)t) / (__uint128_t)warmup_steps);
+    }
+    if (t <= total_steps) {
+        if (total_steps <= warmup_steps) return eta_min;
+        uint64_t D = (uint64_t)(total_steps - warmup_steps);
+        uint64_t k = (uint64_t)(t - warmup_steps);
+        uint64_t r = D - k;
+        __uint128_t h_num = (__uint128_t)r * (__uint128_t)r * (__uint128_t)(D + 2ULL * k);
+        __uint128_t h_den = (__uint128_t)D * (__uint128_t)D * (__uint128_t)D;
+        return eta_min + (uint32_t)(((__uint128_t)span * h_num) / h_den);
+    }
+    return eta_min;
+}
+
+static void apply_hermite_step_q24(CudaCtx *ctx, ModelBuffers *mb, uint64_t *W_dst, uint32_t eta_q24) {
+    uint32_t P = (uint32_t)mb->pl.total_params;
+    uint32_t tg = (P < 256U) ? P : 256U;
+    prod_apply_dyadic_step_q24<<<dim3(ceil_div_u32(P, tg), 1U, 1U), dim3(tg, 1U, 1U)>>>(
+        mb->W, mb->D_opt, W_dst, mb->param_shifts, make_cfg6(P, eta_q24, mb->cfg.wd_off), ctx->err_buf);
+    sync_and_check("apply_hermite_step_q24");
+}
+
 static void load_batch_from_stream(ModelBuffers *mb, const uint32_t *stream, size_t stream_len, uint64_t seq_cursor) {
     uint32_t T = mb->cfg.T;
     size_t num_seqs = (stream_len > (size_t)T) ? ((stream_len - 1U) / (size_t)T) : 1U;
@@ -2173,6 +2201,12 @@ static uint32_t run_app(const CliArgs &args) {
         uint32_t fixed_k        = os_parse_u32(os_get_arg(args, "--fixed-k", "0"));
         uint32_t k_min          = os_parse_u32(os_get_arg(args, "--k-min", "0"));
         uint32_t k_widen_streak = os_parse_u32(os_get_arg(args, "--k-widen-streak", "2"));
+        std::string lrSchedArg  = os_get_arg(args, "--lr-schedule", "pow2");
+        uint32_t use_hermite    = (lrSchedArg == "hermite") ? 1U : 0U;
+        uint32_t eta_max_q24    = os_parse_u32(os_get_arg(args, "--eta-max-q24", "8388608")); /* 2^23 = 0.5 (k=1) */
+        uint32_t eta_min_q24    = os_parse_u32(os_get_arg(args, "--eta-min-q24", "1048576")); /* 2^20 = 1/16 (k=4) */
+        uint32_t warmup_steps   = os_parse_u32(os_get_arg(args, "--warmup-steps", "28"));
+        uint32_t sched_total    = os_parse_u32(os_get_arg(args, "--sched-total-steps", os_u64_str(start_step + steps)));
         std::string kStartArg   = os_get_arg(args, "--k-start", "");
         if (!kStartArg.empty()) k_star = os_parse_u32(kStartArg);
         if (fixed_k > 0U) k_star = fixed_k;
@@ -2210,6 +2244,70 @@ static uint32_t run_app(const CliArgs &args) {
         uint64_t tokens_seen = 0ULL;
         uint32_t accepts = 0U, holds = 0U, restarts = 0U;
         uint64_t best_val_hi = 0xFFFFFFFFFFFFFFFFULL;
+
+        if (use_hermite != 0U) {
+            /* Continuous zero-rollback pure-SFT smooth Hermite LR schedule (CosineSchedule.lean, 0 axioms) */
+            for (uint32_t s = 1U; s <= steps; ++s) {
+                uint32_t step = start_step + s;
+                uint64_t dir_cursor = seq_offset + (uint64_t)(s - 1U) * (uint64_t)dir_accum * (uint64_t)B_seq;
+                uint64_t dir_lo_sum = 0ULL;
+                for (uint32_t a = 0U; a < dir_accum; ++a) {
+                    load_batch_from_stream(&mb, train_stream, train_len, dir_cursor + (uint64_t)a * (uint64_t)B_seq);
+                    uint64_t lo = 0ULL, hi = 0ULL;
+                    run_forward(&ctx, &mb, mb.W, 1U, &lo, &hi);
+                    run_backward(&ctx, &mb, (a == 0U) ? 1U : 0U);
+                    dir_lo_sum += lo;
+                    tokens_seen += (uint64_t)mb.N_tok;
+                }
+                uint64_t dir_lo = dir_lo_sum / (uint64_t)dir_accum;
+                uint32_t eta_q24 = dyadic_hermite_schedule_q24(eta_min_q24, eta_max_q24, warmup_steps, sched_total, step - 1U);
+                launch_opt_dir(&ctx, &mb, step, 0U);
+                apply_hermite_step_q24(&ctx, &mb, mb.W, eta_q24);
+                accepts += 1U;
+                uint32_t ef = read_err_flags(&ctx);
+                if (ef != 0U) {
+                    os_write_err("FATAL: err_flags=" + os_u64_str(ef) + " at hermite step " + os_u64_str(step) + "\n");
+                    return 1U;
+                }
+                if (s == 1U || s % log_every == 0U || s == steps) {
+                    uint64_t dt_s = (os_now_ns() - t_start) / 1000000000ULL;
+                    uint64_t tps = (dt_s > 0ULL) ? (tokens_seen / dt_s) : 0ULL;
+                    os_write_out("step=" + os_u64_str(step) + " tok=" + os_u64_str(tokens_seen) +
+                                 " dir_lo=" + os_q40_decimal6(dir_lo) +
+                                 " eta_q24=" + os_u64_str(eta_q24) +
+                                 " tok/s=" + os_u64_str(tps) + " ef=" + os_u64_str(ef) + "\n");
+                }
+                if (eval_every > 0U && (step % eval_every == 0U || s == steps)) {
+                    uint64_t vlo = 0ULL, vhi = 0ULL;
+                    for (uint32_t eb = 0U; eb < eval_batch; ++eb) {
+                        load_batch_from_stream(&mb, val_stream, val_len, (uint64_t)eb * (uint64_t)B_seq);
+                        uint64_t l0 = 0ULL, h0 = 0ULL;
+                        run_forward(&ctx, &mb, mb.W, 0U, &l0, &h0);
+                        vlo += l0; vhi += h0;
+                    }
+                    vlo /= (uint64_t)eval_batch;
+                    vhi = (vhi + (uint64_t)eval_batch - 1ULL) / (uint64_t)eval_batch;
+                    os_write_out("EVAL step=" + os_u64_str(step) +
+                                 " val_surp=[" + os_q40_decimal6(vlo) + "," + os_q40_decimal6(vhi) + "]" +
+                                 " best_val_hi=" + ((best_val_hi == 0xFFFFFFFFFFFFFFFFULL) ? std::string("inf") : os_q40_decimal6(best_val_hi)) + "\n");
+                    if (vhi < best_val_hi) {
+                        best_val_hi = vhi;
+                        if (save_every > 0U && step % save_every != 0U && s < steps) {
+                            save_checkpoint(ckptOut + ".best", &mb, step, 0U);
+                        }
+                    }
+                }
+                if (save_every > 0U && (step % save_every == 0U || s == steps)) {
+                    save_checkpoint(ckptOut, &mb, step, 0U);
+                }
+            }
+            uint32_t ef_fin = read_err_flags(&ctx);
+            os_write_out("TRAIN_DONE schedule=hermite final_step=" + os_u64_str(start_step + steps) +
+                         " accepts=" + os_u64_str(accepts) + " holds=0" +
+                         " best_val_hi=" + ((best_val_hi == 0xFFFFFFFFFFFFFFFFULL) ? std::string("inf") : os_q40_decimal6(best_val_hi)) +
+                         " ef=" + os_u64_str(ef_fin) + "\n");
+            return (ef_fin == 0U) ? 0U : 1U;
+        }
 
         if (win_steps >= 2U) {
             size_t pbytes = mb.pl.total_params * sizeof(uint64_t);

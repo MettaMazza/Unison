@@ -2821,6 +2821,59 @@ __global__ void prod_apply_dyadic_step(
     W_out[tid] = dp64_add(w_cur, step_w, err_flags);
 }
 
+/* Smooth rational step application backed by zero-axiom `UnisonV2.Core.CosineSchedule.dyadicScheduleQ`:
+ * `eta_q24 in [0, 2^24]` is an exact unsigned Q24 rational learning rate (zero floats, zero signed ints).
+ * Bit-identical to `prod_apply_dyadic_step` whenever `eta_q24 = 2^(24 - k)`. */
+__global__ void prod_apply_dyadic_step_q24(
+    const uint64_t *W_base,
+    const uint64_t *D,
+    uint64_t       *W_out,
+    const uint32_t *param_shift, /* [N] bit31=has_wd, bits0..30=sh_param */
+    Cfg6            cfg_s, /* [N, eta_q24, wd_off] */
+    uint32_t    *err_flags)
+{
+    const uint32_t *cfg = cfg_s.v;
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+
+    uint32_t N = cfg[0];
+    uint64_t eta_q24 = (uint64_t)cfg[1];
+    uint32_t wd_off = cfg[2];
+    if (tid >= N) return;
+    dp64_t d = dp64_unpack(D[tid], err_flags);
+    if (d.present == 0U || eta_q24 == 0ULL) {
+        W_out[tid] = W_base[tid];
+        return;
+    }
+    uint32_t ps_raw = param_shift[tid];
+    uint32_t has_wd = (ps_raw >> 31U) & 1U;
+    uint32_t sh_p = ps_raw & 0x7FFFFFFFU;
+    uint64_t w_cur = W_base[tid];
+    if (wd_off != 0U && has_wd != 0U) {
+        dp64_t wb = dp64_unpack(w_cur, err_flags);
+        if (wb.present != 0U) {
+            uint32_t dec_sh = UNISON_B + sh_p + wd_off;
+            uint64_t dec_mag = (dec_sh < 63U)
+                ? u128_round_div_pow2(u128_mul64(wb.mag, eta_q24), dec_sh, err_flags)
+                : 0ULL;
+            if (dec_mag >= wb.mag) {
+                w_cur = 0ULL;
+            } else if (dec_mag > 0ULL) {
+                w_cur = dp64_pack_checked(wb.dir, wb.mag - dec_mag, err_flags);
+            }
+        }
+    }
+    uint32_t step_sh = UNISON_B + sh_p;
+    uint64_t step_mag = (step_sh < 63U)
+        ? u128_round_div_pow2(u128_mul64(d.mag, eta_q24), step_sh, err_flags)
+        : 0ULL;
+    if (step_mag == 0ULL) {
+        W_out[tid] = w_cur;
+        return;
+    }
+    uint64_t step_w = dp64_pack_checked(d.dir, step_mag, err_flags);
+    W_out[tid] = dp64_add(w_cur, step_w, err_flags);
+}
+
 /* ============================================================================
  * HIGH-THROUGHPUT BIT-EXACT 32x64 (2x4 REGISTER-BLOCKED) GEMM KERNELS (M3 ULTRA)
  * 16x16 threads compute a 32x64 output tile using packed uint32_t (dir<<31|mag)
