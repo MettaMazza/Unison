@@ -1,0 +1,28 @@
+{
+  "label": "CONTROL_FP32",
+  "warning": "CLASSICAL FLOATING-POINT (BF16/FP32) DIAGNOSTIC CONTROL ONLY — NOT SFT-PURE",
+  "utc": "2026-12-31T14:19:00Z",
+  "device": "NVIDIA A100-SXM4-40GB",
+  "repo_commit": "2240947",
+  "params": 131443712,
+  "tokens_trained": 188743680,
+  "wall_s": 1267.9,
+  "avg_tok_per_s": 149260,
+  "runtime_unassigned_verified": true,
+  "drive_saved_dir": "/content/drive/MyDrive/Unison_H100/step1_control_fp32",
+  "milestones": [
+    {"step": 360, "tokens": 47185920, "wall_s": 344.3, "clean_val_bpb": 1.551543, "found_v3_val_bpb": 1.524877, "conv_val_bpb": 1.588379, "fact_swap": "40/80", "fact_swap_all4": "0/20"},
+    {"step": 720, "tokens": 94371840, "wall_s": 652.2, "clean_val_bpb": 1.411798, "found_v3_val_bpb": 1.368733, "conv_val_bpb": 1.432469, "fact_swap": "40/80", "fact_swap_all4": "0/20"},
+    {"step": 1080, "tokens": 141557760, "wall_s": 960.1, "clean_val_bpb": 1.345882, "found_v3_val_bpb": 1.300303, "conv_val_bpb": 1.351783, "fact_swap": "39/80", "fact_swap_all4": "0/20"},
+    {"step": 1440, "tokens": 188743680, "wall_s": 1267.9, "clean_val_bpb": 1.320658, "found_v3_val_bpb": 1.268165, "conv_val_bpb": 1.320214, "fact_swap": "41/80", "fact_swap_all4": "0/20"}
+  ],
+  "final_comparison_at_188_74m": {
+    "control_fp32": {"clean_val_bpb": 1.320658, "found_v3_val_bpb": 1.268165, "conv_val_bpb": 1.320214, "fact_swap": "41/80 (0/20 all4)", "dev_eos": "13/24", "rep4": 0.4192},
+    "unison_unsigned_int_seg45": {"clean_val_bpb": 1.471086, "found_v3_val_bpb": 1.441045, "conv_val_bpb": 1.512187, "fact_swap": "41/80 (0/20 all4)", "dev_eos": "12/24", "rep4": 0.3826},
+    "gpt2_124m_control": {"found_v3_val_bpb": 1.057620, "conv_val_bpb": 1.044495},
+    "unison_minus_control_prose_bpb": 0.172880,
+    "unison_minus_control_conv_bpb": 0.191973,
+    "unison_minus_control_clean_bpb": 0.150428,
+    "verdict": "CASE_B_UNISON_OPTIMIZER_OR_ARCH_PENALTY"
+  }
+}
