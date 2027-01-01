@@ -158,6 +158,10 @@ typedef struct {
     std::string dev_name;
     uint16_t *pos_A;
     uint16_t *pos_B;
+    uint32_t *pos_A_hi;
+    uint32_t *pos_A_lo;
+    uint32_t *pos_B_hi;
+    uint32_t *pos_B_lo;
     uint32_t *pos_sumA;
     uint32_t *pos_sumB;
     uint32_t *pos_metaA;
@@ -179,6 +183,7 @@ typedef struct {
     uint32_t use_pos16;
     uint32_t use_dp4a;
     uint32_t use_mma_u8;
+    uint32_t use_grad_ckpt;
     uint32_t sm_major;
     uint32_t *err_buf;
 } CudaCtx;
@@ -188,6 +193,8 @@ static void init_cuda_ctx(CudaCtx *ctx) {
     ctx->dev_name = os_cuda_device_name();
     ctx->sm_major = os_cuda_sm_major();
     ctx->pos_A = nullptr; ctx->pos_B = nullptr;
+    ctx->pos_A_hi = nullptr; ctx->pos_A_lo = nullptr;
+    ctx->pos_B_hi = nullptr; ctx->pos_B_lo = nullptr;
     ctx->pos_sumA = nullptr; ctx->pos_sumB = nullptr;
     ctx->pos_metaA = nullptr; ctx->pos_metaB = nullptr;
     ctx->pos_part = nullptr;
@@ -200,6 +207,7 @@ static void init_cuda_ctx(CudaCtx *ctx) {
     ctx->use_pos16 = 0U;
     ctx->use_dp4a = 0U;
     ctx->use_mma_u8 = 0U;
+    ctx->use_grad_ckpt = 0U;
     ctx->err_buf = dev_alloc_u32(1U);
 }
 
@@ -613,8 +621,16 @@ static void alloc_model_buffers(CudaCtx *ctx, ModelCfg cfg, uint32_t B_seq,
     mb->x_ping = nullptr;
     mb->x_pong = nullptr;
     if (need_train != 0U) {
-        for (uint32_t l = 0U; l < cfg.L; ++l) {
-            alloc_layer_acts(&mb->acts[l], cfg, B_seq, N, ctx->use_pos16, 1U);
+        if (ctx->use_grad_ckpt != 0U) {
+            alloc_layer_acts(&mb->acts[0], cfg, B_seq, N, ctx->use_pos16, 1U);
+            for (uint32_t l = 1U; l < cfg.L; ++l) {
+                mb->acts[l] = mb->acts[0];
+                mb->acts[l].x_in = dev_alloc_u64(N * d);
+            }
+        } else {
+            for (uint32_t l = 0U; l < cfg.L; ++l) {
+                alloc_layer_acts(&mb->acts[l], cfg, B_seq, N, ctx->use_pos16, 1U);
+            }
         }
     } else {
         mb->x_ping = dev_alloc_u64(N * d);
@@ -678,14 +694,20 @@ static void alloc_model_buffers(CudaCtx *ctx, ModelCfg cfg, uint32_t B_seq,
     if (ctx->use_pos16 != 0U) {
         size_t max_w = (cfg.d_ffn > cfg.V) ? cfg.d_ffn : cfg.V;
         if (cfg.d > max_w) max_w = cfg.d;
+        size_t max_inner = (cfg.d_ffn > cfg.d) ? cfg.d_ffn : cfg.d;
         size_t max_r = (N > max_w) ? N : max_w;
         size_t n_pad = (N + 31U) & ~(size_t)31U;
         size_t w_pad = (max_w + 31U) & ~(size_t)31U;
+        size_t in_pad = (max_inner + 31U) & ~(size_t)31U;
         size_t a_elems = n_pad * w_pad;
-        size_t b_elems = (max_w > cfg.d ? max_w : cfg.d) * ((n_pad > w_pad) ? n_pad : w_pad);
+        size_t b_elems = in_pad * w_pad;
         if (a_elems < b_elems) a_elems = b_elems;
         ctx->pos_A     = dev_alloc_u16(a_elems);
         ctx->pos_B     = dev_alloc_u16(a_elems);
+        ctx->pos_A_hi  = dev_alloc_u32(a_elems >> 2U);
+        ctx->pos_A_lo  = dev_alloc_u32(a_elems >> 2U);
+        ctx->pos_B_hi  = dev_alloc_u32(a_elems >> 2U);
+        ctx->pos_B_lo  = dev_alloc_u32(a_elems >> 2U);
         size_t meta_r = (max_r < 4U) ? 4U : max_r;
         ctx->pos_sumA  = dev_alloc_u32(max_r);
         ctx->pos_sumB  = dev_alloc_u32(max_r);
@@ -719,10 +741,16 @@ static inline uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
 }
 
 static void launch_pos16_pack_rows(CudaCtx *ctx, const uint64_t *X, uint32_t R, uint32_t C, uint32_t C_pad,
-                                   uint16_t *dstPos, uint32_t *dstSum, uint32_t *meta) {
+                                   uint16_t *dstPos, uint32_t *dstHi, uint32_t *dstLo, uint32_t *dstSum, uint32_t *meta) {
+    bool use_planar = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && dstHi != nullptr && dstLo != nullptr);
     if (ctx->use_pos16 >= 4U) {
-        prod_pos16_pack_rows_perrow<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
-            X, meta, dstPos, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
+        if (use_planar) {
+            prod_pos16_pack_rows_perrow_u8<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
+                X, meta, dstHi, dstLo, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
+        } else {
+            prod_pos16_pack_rows_perrow<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
+                X, meta, dstPos, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
+        }
         return;
     }
     prod_pos16_zero_meta<<<dim3(1U, 1U, 1U), dim3(4U, 1U, 1U)>>>(meta);
@@ -732,12 +760,41 @@ static void launch_pos16_pack_rows(CudaCtx *ctx, const uint64_t *X, uint32_t R, 
     if (n_tg == 0U) n_tg = 1U;
     prod_pos16_max_bitlen<<<dim3(n_tg, 1U, 1U), dim3(256U, 1U, 1U)>>>(
         X, meta, make_cfg6(total), ctx->err_buf);
-    prod_pos16_pack_rows<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
-        X, meta, dstPos, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
+    if (use_planar) {
+        prod_pos16_pack_rows_u8<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
+            X, meta, dstHi, dstLo, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
+    } else {
+        prod_pos16_pack_rows<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
+            X, meta, dstPos, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
+    }
 }
 
 static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R, uint32_t C, uint32_t C_pad,
-                                    uint16_t *dstPos, uint32_t *dstSum, uint32_t *meta) {
+                                    uint16_t *dstPos, uint32_t *dstHi, uint32_t *dstLo, uint32_t *dstSum, uint32_t *meta,
+                                    uint32_t per_row) {
+    bool use_planar = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && dstHi != nullptr && dstLo != nullptr);
+    if (use_planar) {
+        uint32_t z_meta = (per_row != 0U) ? R : 4U;
+        prod_zero_u32<<<dim3(ceil_div_u32(z_meta, 256U), 1U, 1U), dim3(256U, 1U, 1U)>>>(meta, make_cfg6(z_meta));
+        prod_zero_u32<<<dim3(ceil_div_u32(R, 256U), 1U, 1U), dim3(256U, 1U, 1U)>>>(dstSum, make_cfg6(R));
+        if (per_row != 0U) {
+            uint32_t gy_c = (C + 255U) / 256U;
+            if (gy_c == 0U) gy_c = 1U;
+            if (gy_c > 16U) gy_c = 16U;
+            prod_pos16_col_max_bitlen<<<dim3(ceil_div_u32(R, 32U), gy_c, 1U), dim3(32U, 8U, 1U)>>>(
+                X, meta, make_cfg6(R, C), ctx->err_buf);
+        } else {
+            uint32_t total = R * C;
+            uint32_t n_tg = (total + 1023U) / 1024U;
+            if (n_tg > 256U) n_tg = 256U;
+            if (n_tg == 0U) n_tg = 1U;
+            prod_pos16_max_bitlen<<<dim3(n_tg, 1U, 1U), dim3(256U, 1U, 1U)>>>(
+                X, meta, make_cfg6(total), ctx->err_buf);
+        }
+        prod_pos16_pack_trans_u8<<<dim3(C_pad / 32U, ceil_div_u32(R, 32U), 1U), dim3(32U, 8U, 1U)>>>(
+            X, meta, dstHi, dstLo, dstSum, make_cfg6(R, C, C_pad, per_row), ctx->err_buf);
+        return;
+    }
     prod_pos16_zero_meta<<<dim3(1U, 1U, 1U), dim3(4U, 1U, 1U)>>>(meta);
     uint32_t total = R * C;
     uint32_t n_tg = (total + 1023U) / 1024U;
@@ -753,8 +810,9 @@ static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R,
 
 static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32_t N, uint32_t K_pad,
                                    uint32_t extra_sh, uint32_t accum, uint32_t allow_splitk) {
+    bool use_mma128 = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && ctx->pos_A_hi != nullptr && ctx->pos_B_hi != nullptr);
     uint32_t gx = (N + 63U) / 64U;
-    uint32_t gy = (M + 63U) / 64U;
+    uint32_t gy = use_mma128 ? ((M + 127U) / 128U) : ((M + 63U) / 64U);
     uint32_t S = 1U;
     if (allow_splitk != 0U && ctx->pos_part != nullptr && (size_t)M * (size_t)N * 8U <= ctx->pos_part_cap) {
         uint32_t tiles = gx * gy;
@@ -762,9 +820,9 @@ static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32
         else if (tiles <= 1024U && K_pad >= 256U) S = 4U;
     }
     if (S > 1U) {
-        if (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U) {
-            prod_gemm_nt_pos16_splitk_mma_u8<<<dim3(gx, gy, S), dim3(256U, 1U, 1U)>>>(
-                (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B, ctx->pos_part, make_cfg6(M, N, K_pad, S));
+        if (use_mma128) {
+            prod_gemm_nt_pos16_splitk_mma128<<<dim3(gx, gy, S), dim3(256U, 1U, 1U)>>>(
+                ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_B_hi, ctx->pos_B_lo, ctx->pos_part, make_cfg6(M, N, K_pad, S));
         } else if (ctx->use_dp4a != 0U) {
             prod_gemm_nt_pos16_splitk_dp4a<<<dim3(gx, gy, S), dim3(16U, 16U, 1U)>>>(
                 (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B, ctx->pos_part, make_cfg6(M, N, K_pad, S));
@@ -778,11 +836,18 @@ static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32
             ctx->pos_part, ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
             C, make_cfg6(M, N, K_pad, S, extra_sh, accum), ctx->err_buf);
     } else {
-        if (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U) {
-            prod_gemm_nt_pos16_mma_u8<<<dim3(gx, gy, 1U), dim3(256U, 1U, 1U)>>>(
-                (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B,
-                ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
-                C, make_cfg6(M, N, K_pad, extra_sh, accum), ctx->err_buf);
+        if (use_mma128) {
+            if (K_pad <= 8192U) {
+                prod_gemm_nt_pos16_mma128<true><<<dim3(gx, gy, 1U), dim3(256U, 1U, 1U)>>>(
+                    ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_B_hi, ctx->pos_B_lo,
+                    ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
+                    C, make_cfg6(M, N, K_pad, extra_sh, accum), ctx->err_buf);
+            } else {
+                prod_gemm_nt_pos16_mma128<false><<<dim3(gx, gy, 1U), dim3(256U, 1U, 1U)>>>(
+                    ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_B_hi, ctx->pos_B_lo,
+                    ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
+                    C, make_cfg6(M, N, K_pad, extra_sh, accum), ctx->err_buf);
+            }
         } else if (ctx->use_dp4a != 0U) {
             prod_gemm_nt_pos16_dp4a<<<dim3(gx, gy, 1U), dim3(16U, 16U, 1U)>>>(
                 (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B,
@@ -839,8 +904,8 @@ static void launch_gemm_nt(CudaCtx *ctx, const uint64_t *A, const uint64_t *B, u
     if (ctx->use_pos16 != 0U) {
         uint32_t K_pad = (K + 31U) & ~31U;
         uint32_t aflags = (ctx->use_pos16 >= 4U) ? (accum | 6U) : accum;
-        launch_pos16_pack_rows(ctx, A, M, K, K_pad, ctx->pos_A, ctx->pos_sumA, ctx->pos_metaA);
-        launch_pos16_pack_rows(ctx, B, N, K, K_pad, ctx->pos_B, ctx->pos_sumB, ctx->pos_metaB);
+        launch_pos16_pack_rows(ctx, A, M, K, K_pad, ctx->pos_A, ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_sumA, ctx->pos_metaA);
+        launch_pos16_pack_rows(ctx, B, N, K, K_pad, ctx->pos_B, ctx->pos_B_hi, ctx->pos_B_lo, ctx->pos_sumB, ctx->pos_metaB);
         launch_pos16_matmul_nt(ctx, C, M, N, K_pad, extra_sh, aflags, 0U);
         return;
     }
@@ -852,7 +917,7 @@ static void launch_gemm_nt_reuseA(CudaCtx *ctx, const uint64_t *A, const uint64_
     if (ctx->use_pos16 != 0U) {
         uint32_t K_pad = (K + 31U) & ~31U;
         uint32_t aflags = (ctx->use_pos16 >= 4U) ? (accum | 6U) : accum;
-        launch_pos16_pack_rows(ctx, B, N, K, K_pad, ctx->pos_B, ctx->pos_sumB, ctx->pos_metaB);
+        launch_pos16_pack_rows(ctx, B, N, K, K_pad, ctx->pos_B, ctx->pos_B_hi, ctx->pos_B_lo, ctx->pos_sumB, ctx->pos_metaB);
         launch_pos16_matmul_nt(ctx, C, M, N, K_pad, extra_sh, aflags, 0U);
         return;
     }
@@ -863,9 +928,10 @@ static void launch_gemm_nn(CudaCtx *ctx, const uint64_t *A, const uint64_t *B, u
                            uint32_t M, uint32_t K, uint32_t N, uint32_t extra_sh, uint32_t accum) {
     if (ctx->use_pos16 != 0U) {
         uint32_t N_pad = (N + 31U) & ~31U;
-        uint32_t aflags = (ctx->use_pos16 >= 4U) ? (accum | 2U) : accum;
-        launch_pos16_pack_rows(ctx, A, M, N, N_pad, ctx->pos_A, ctx->pos_sumA, ctx->pos_metaA);
-        launch_pos16_pack_trans(ctx, B, K, N, N_pad, ctx->pos_B, ctx->pos_sumB, ctx->pos_metaB);
+        uint32_t prB = (ctx->use_pos16 >= 6U) ? 1U : 0U;
+        uint32_t aflags = (prB != 0U) ? (accum | 6U) : ((ctx->use_pos16 >= 4U) ? (accum | 2U) : accum);
+        launch_pos16_pack_rows(ctx, A, M, N, N_pad, ctx->pos_A, ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_sumA, ctx->pos_metaA);
+        launch_pos16_pack_trans(ctx, B, K, N, N_pad, ctx->pos_B, ctx->pos_B_hi, ctx->pos_B_lo, ctx->pos_sumB, ctx->pos_metaB, prB);
         launch_pos16_matmul_nt(ctx, C, M, K, N_pad, extra_sh, aflags, 0U);
         return;
     }
@@ -876,9 +942,11 @@ static void launch_gemm_tn(CudaCtx *ctx, const uint64_t *dC, const uint64_t *A, 
                            uint32_t M, uint32_t N, uint32_t K, uint32_t extra_sh, uint32_t accum) {
     if (ctx->use_pos16 != 0U) {
         uint32_t M_pad = (M + 31U) & ~31U;
-        launch_pos16_pack_trans(ctx, dC, N, M, M_pad, ctx->pos_A, ctx->pos_sumA, ctx->pos_metaA);
-        launch_pos16_pack_trans(ctx, A, K, M, M_pad, ctx->pos_B, ctx->pos_sumB, ctx->pos_metaB);
-        launch_pos16_matmul_nt(ctx, dW, N, K, M_pad, extra_sh, accum, 1U);
+        uint32_t pr = (ctx->use_pos16 >= 6U) ? 1U : 0U;
+        uint32_t aflags = (pr != 0U) ? (accum | 6U) : accum;
+        launch_pos16_pack_trans(ctx, dC, N, M, M_pad, ctx->pos_A, ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_sumA, ctx->pos_metaA, pr);
+        launch_pos16_pack_trans(ctx, A, K, M, M_pad, ctx->pos_B, ctx->pos_B_hi, ctx->pos_B_lo, ctx->pos_sumB, ctx->pos_metaB, pr);
+        launch_pos16_matmul_nt(ctx, dW, N, K, M_pad, extra_sh, aflags, 1U);
         return;
     }
     launch_gemm_tn_b24(ctx, dC, A, dW, M, N, K, extra_sh, accum);
@@ -888,8 +956,10 @@ static void launch_gemm_tn_reuseB(CudaCtx *ctx, const uint64_t *dC, const uint64
                                   uint32_t M, uint32_t N, uint32_t K, uint32_t extra_sh, uint32_t accum) {
     if (ctx->use_pos16 != 0U) {
         uint32_t M_pad = (M + 31U) & ~31U;
-        launch_pos16_pack_trans(ctx, dC, N, M, M_pad, ctx->pos_A, ctx->pos_sumA, ctx->pos_metaA);
-        launch_pos16_matmul_nt(ctx, dW, N, K, M_pad, extra_sh, accum, 1U);
+        uint32_t pr = (ctx->use_pos16 >= 6U) ? 1U : 0U;
+        uint32_t aflags = (pr != 0U) ? (accum | 6U) : accum;
+        launch_pos16_pack_trans(ctx, dC, N, M, M_pad, ctx->pos_A, ctx->pos_A_hi, ctx->pos_A_lo, ctx->pos_sumA, ctx->pos_metaA, pr);
+        launch_pos16_matmul_nt(ctx, dW, N, K, M_pad, extra_sh, aflags, 1U);
         return;
     }
     launch_gemm_tn_b24(ctx, dC, A, dW, M, N, K, extra_sh, accum);
@@ -1032,11 +1102,12 @@ static void build_embed_csr_and_upload(ModelBuffers *mb) {
     os_cuda_check(cudaMemcpy(mb->occ_pos, mb->h_occ_pos.data(), (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload occ_pos");
 }
 
-static void run_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
-                        uint32_t compute_grad, uint64_t *out_lo, uint64_t *out_hi) {
-    build_doc_start_and_upload(mb);
+static void run_layer_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
+                              uint32_t l, uint64_t *cur_x, uint64_t *next_x) {
     ModelCfg cfg = mb->cfg;
     const ParamLayout *pl = &mb->pl;
+    LayerActs *a = &mb->acts[l];
+    size_t lb = pl->layer_base[l];
     uint32_t B_seq = mb->B_seq;
     uint32_t T = cfg.T;
     uint32_t N = mb->N_tok;
@@ -1047,10 +1118,110 @@ static void run_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
     uint32_t use_rms = (cfg.v21_flags & 1U);
     uint32_t use_swiglu = (cfg.v21_flags & 2U);
     uint32_t uncrushed = (cfg.v21_flags & 4U);
-    uint32_t fixed_gf = (cfg.v21_flags & 8U);
     uint32_t sh_lin = (cfg.arch_mode >= 1U) ? half_depth_shift(d) : 0U;
     uint32_t sh_wo  = (cfg.arch_mode >= 1U) ? (half_depth_shift(d) + ((uncrushed != 0U) ? 0U : residual_depth_shift(cfg.L))) : 0U;
     uint32_t sh_wd  = (cfg.arch_mode >= 1U) ? (half_depth_shift(df) + ((uncrushed != 0U) ? 0U : residual_depth_shift(cfg.L))) : 0U;
+
+    launch_norm_fwd(ctx, cur_x, Wbuf + lb + pl->loff_g1, a->n1, a->n1_raw, a->n1_sabs, N, d, use_rms);
+
+    launch_gemm_nt(ctx, a->n1, Wbuf + lb + pl->loff_wq, a->Q_pre, N, d, d, sh_lin, 0U);
+    launch_gemm_nt_reuseA(ctx, a->n1, Wbuf + lb + pl->loff_wk, a->K_pre, N, d, d, sh_lin, 0U);
+    launch_gemm_nt_reuseA(ctx, a->n1, Wbuf + lb + pl->loff_wv, a->V, N, d, d, sh_lin, 0U);
+    launch_norm_fwd(ctx, a->Q_pre, mb->ones_dh, a->Q, a->Q_raw, a->Q_sabs, N * H, dh, use_rms);
+    launch_norm_fwd(ctx, a->K_pre, mb->ones_dh, a->K, a->K_raw, a->K_sabs, N * H, dh, use_rms);
+    launch_phase_rot(ctx, a->Q, mb->phase_lut, B_seq, T, H, dh, 0U);
+    launch_phase_rot(ctx, a->K, mb->phase_lut, B_seq, T, H, dh, 0U);
+
+    if (ctx->use_pos16 != 0U && ctx->use_pos16 != 5U && a->P_u16 != nullptr &&
+        T >= 32U && (T & 31U) == 0U && dh >= 32U && (dh & 31U) == 0U) {
+        uint32_t BH = B_seq * H;
+        bool attn_mma = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U);
+        launch_pos16_pack_bthd(ctx, a->Q, B_seq, T, H, dh, ctx->attn_Q_pos, ctx->attn_sumQ, ctx->attn_metaQ);
+        launch_pos16_pack_bthd(ctx, a->K, B_seq, T, H, dh, ctx->attn_K_pos, ctx->attn_sumK, ctx->attn_metaK);
+        if (attn_mma) {
+            prod_attn_qk_pos16_mma_u8<<<dim3(T / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
+                (const u16x4_t *)ctx->attn_Q_pos, (const u16x4_t *)ctx->attn_K_pos,
+                ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaQ, ctx->attn_metaK,
+                a->R_attn, make_cfg6(BH, T, dh, cfg.score_shift), ctx->err_buf);
+        } else {
+            prod_attn_qk_pos16<<<dim3(T / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
+                (const u16x4_t *)ctx->attn_Q_pos, (const u16x4_t *)ctx->attn_K_pos,
+                ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaQ, ctx->attn_metaK,
+                a->R_attn, make_cfg6(BH, T, dh, cfg.score_shift), ctx->err_buf);
+        }
+        prod_attn_softmax_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
+            a->P_attn, a->R_attn, a->P_u16, make_cfg6(BH, T, H), ctx->err_buf, mb->doc_start);
+        launch_pos16_pack_bthd(ctx, a->V, B_seq, T, H, dh, ctx->attn_V_pos, ctx->attn_sumQ, ctx->attn_metaV);
+        if (attn_mma) {
+            prod_attn_pv_pos16_mma_u8<<<dim3(dh / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
+                (const u16x4_t *)a->P_u16, (const u16x4_t *)ctx->attn_V_pos, ctx->attn_metaV,
+                a->attn_O, make_cfg6(B_seq, T, H, dh), ctx->err_buf);
+        } else {
+            prod_attn_pv_pos16<<<dim3(dh / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
+                (const u16x4_t *)a->P_u16, (const u16x4_t *)ctx->attn_V_pos, ctx->attn_metaV,
+                a->attn_O, make_cfg6(B_seq, T, H, dh), ctx->err_buf);
+        }
+    } else {
+        prod_causal_attn_fwd<<<dim3(T, H, B_seq), dim3(64U, 1U, 1U)>>>(
+            a->Q, a->K, a->V, a->attn_O, a->P_attn, a->R_attn,
+            make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf, mb->doc_start);
+    }
+
+    launch_gemm_nt(ctx, a->attn_O, Wbuf + lb + pl->loff_wo, a->x_mid, N, d, d, sh_wo, 0U);
+    launch_vec_add(ctx, cur_x, a->x_mid, a->x_mid, N * d);
+
+    if (cfg.no_reentry == 0U) {
+        uint32_t tgx = (d < 64U) ? d : 64U;
+        prod_reentry_btap_fwd<<<dim3(ceil_div_u32(d, tgx), T, B_seq), dim3(tgx, 1U, 1U)>>>(
+            a->x_mid, a->H_prev, make_cfg6(B_seq, T, d, 1U), ctx->err_buf, mb->doc_start);
+        launch_halfone_blend(ctx, a->x_mid, a->H_prev, a->f1_in, N * d);
+        launch_norm_fwd(ctx, a->f1_in, Wbuf + lb + pl->loff_g2, a->f1_n2, a->f1_n2_raw, a->f1_n2_sabs, N, d, use_rms);
+    } else {
+        launch_norm_fwd(ctx, a->x_mid, Wbuf + lb + pl->loff_g2, a->f1_n2, a->f1_n2_raw, a->f1_n2_sabs, N, d, use_rms);
+    }
+
+    launch_gemm_nt(ctx, a->f1_n2, Wbuf + lb + pl->loff_wg, a->f1_gate, N, df, d, sh_lin, 0U);
+    launch_gemm_nt_reuseA(ctx, a->f1_n2, Wbuf + lb + pl->loff_wu, a->f1_up, N, df, d, sh_lin, 0U);
+    launch_glu_fwd(ctx, cfg.arch_mode, use_swiglu, a->f1_gate, a->f1_up, a->f1_glu, N * df);
+
+    if (ctx->use_pos16 == 2U || ctx->use_pos16 == 3U) {
+        launch_gemm_nt_b24(ctx, a->f1_glu, Wbuf + lb + pl->loff_wd, a->z1, N, d, df, sh_wd, 0U);
+    } else {
+        launch_gemm_nt(ctx, a->f1_glu, Wbuf + lb + pl->loff_wd, a->z1, N, d, df, sh_wd, 0U);
+    }
+
+    if (cfg.ffn_acts == 1U) {
+        if (next_x != nullptr) launch_vec_add(ctx, a->x_mid, a->z1, next_x, N * d);
+    } else {
+        launch_halfone_blend(ctx, a->x_mid, a->z1, a->m2, N * d);
+        if (cfg.no_reentry == 0U) {
+            launch_halfone_blend(ctx, a->m2, a->H_prev, a->f2_in, N * d);
+            launch_norm_fwd(ctx, a->f2_in, Wbuf + lb + pl->loff_g2, a->f2_n2, a->f2_n2_raw, a->f2_n2_sabs, N, d, use_rms);
+        } else {
+            launch_norm_fwd(ctx, a->m2, Wbuf + lb + pl->loff_g2, a->f2_n2, a->f2_n2_raw, a->f2_n2_sabs, N, d, use_rms);
+        }
+        launch_gemm_nt(ctx, a->f2_n2, Wbuf + lb + pl->loff_wg, a->f2_gate, N, df, d, sh_lin, 0U);
+        launch_gemm_nt_reuseA(ctx, a->f2_n2, Wbuf + lb + pl->loff_wu, a->f2_up, N, df, d, sh_lin, 0U);
+        launch_glu_fwd(ctx, cfg.arch_mode, use_swiglu, a->f2_gate, a->f2_up, a->f2_glu, N * df);
+        if (ctx->use_pos16 == 2U || ctx->use_pos16 == 3U) {
+            launch_gemm_nt_b24(ctx, a->f2_glu, Wbuf + lb + pl->loff_wd, a->z2_raw, N, d, df, sh_wd, 0U);
+        } else {
+            launch_gemm_nt(ctx, a->f2_glu, Wbuf + lb + pl->loff_wd, a->z2_raw, N, d, df, sh_wd, 0U);
+        }
+        launch_halfone_blend(ctx, a->z1, a->z2_raw, a->z2, N * d);
+        if (next_x != nullptr) launch_vec_add(ctx, a->x_mid, a->z2, next_x, N * d);
+    }
+}
+
+static void run_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
+                        uint32_t compute_grad, uint64_t *out_lo, uint64_t *out_hi) {
+    build_doc_start_and_upload(mb);
+    ModelCfg cfg = mb->cfg;
+    const ParamLayout *pl = &mb->pl;
+    uint32_t N = mb->N_tok;
+    uint32_t d = cfg.d;
+    uint32_t use_rms = (cfg.v21_flags & 1U);
+    uint32_t fixed_gf = (cfg.v21_flags & 8U);
 
     uint64_t *x0_dst = (mb->need_train != 0U) ? mb->acts[0].x_in : mb->x_ping;
     {
@@ -1060,88 +1231,11 @@ static void run_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
     }
 
     for (uint32_t l = 0U; l < cfg.L; ++l) {
-        LayerActs *a = &mb->acts[l];
-        size_t lb = pl->layer_base[l];
-        uint64_t *cur_x = (mb->need_train != 0U) ? a->x_in : (((l & 1U) == 0U) ? mb->x_ping : mb->x_pong);
+        uint64_t *cur_x = (mb->need_train != 0U) ? mb->acts[l].x_in : (((l & 1U) == 0U) ? mb->x_ping : mb->x_pong);
         uint64_t *next_x = (l + 1U < cfg.L)
             ? ((mb->need_train != 0U) ? mb->acts[l + 1U].x_in : (((l & 1U) == 0U) ? mb->x_pong : mb->x_ping))
             : mb->x_final;
-
-        launch_norm_fwd(ctx, cur_x, Wbuf + lb + pl->loff_g1, a->n1, a->n1_raw, a->n1_sabs, N, d, use_rms);
-
-        launch_gemm_nt(ctx, a->n1, Wbuf + lb + pl->loff_wq, a->Q_pre, N, d, d, sh_lin, 0U);
-        launch_gemm_nt_reuseA(ctx, a->n1, Wbuf + lb + pl->loff_wk, a->K_pre, N, d, d, sh_lin, 0U);
-        launch_gemm_nt_reuseA(ctx, a->n1, Wbuf + lb + pl->loff_wv, a->V, N, d, d, sh_lin, 0U);
-        launch_norm_fwd(ctx, a->Q_pre, mb->ones_dh, a->Q, a->Q_raw, a->Q_sabs, N * H, dh, use_rms);
-        launch_norm_fwd(ctx, a->K_pre, mb->ones_dh, a->K, a->K_raw, a->K_sabs, N * H, dh, use_rms);
-        launch_phase_rot(ctx, a->Q, mb->phase_lut, B_seq, T, H, dh, 0U);
-        launch_phase_rot(ctx, a->K, mb->phase_lut, B_seq, T, H, dh, 0U);
-
-        if (ctx->use_pos16 != 0U && ctx->use_pos16 != 5U && a->P_u16 != nullptr &&
-            T >= 32U && (T & 31U) == 0U && dh >= 32U && (dh & 31U) == 0U) {
-            uint32_t BH = B_seq * H;
-            launch_pos16_pack_bthd(ctx, a->Q, B_seq, T, H, dh, ctx->attn_Q_pos, ctx->attn_sumQ, ctx->attn_metaQ);
-            launch_pos16_pack_bthd(ctx, a->K, B_seq, T, H, dh, ctx->attn_K_pos, ctx->attn_sumK, ctx->attn_metaK);
-            prod_attn_qk_pos16<<<dim3(T / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
-                (const u16x4_t *)ctx->attn_Q_pos, (const u16x4_t *)ctx->attn_K_pos,
-                ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaQ, ctx->attn_metaK,
-                a->R_attn, make_cfg6(BH, T, dh, cfg.score_shift), ctx->err_buf);
-            prod_attn_softmax_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
-                a->P_attn, a->R_attn, a->P_u16, make_cfg6(BH, T, H), ctx->err_buf, mb->doc_start);
-            launch_pos16_pack_bthd(ctx, a->V, B_seq, T, H, dh, ctx->attn_V_pos, ctx->attn_sumQ, ctx->attn_metaV);
-            prod_attn_pv_pos16<<<dim3(dh / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
-                (const u16x4_t *)a->P_u16, (const u16x4_t *)ctx->attn_V_pos, ctx->attn_metaV,
-                a->attn_O, make_cfg6(B_seq, T, H, dh), ctx->err_buf);
-        } else {
-            prod_causal_attn_fwd<<<dim3(T, H, B_seq), dim3(64U, 1U, 1U)>>>(
-                a->Q, a->K, a->V, a->attn_O, a->P_attn, a->R_attn,
-                make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf, mb->doc_start);
-        }
-
-        launch_gemm_nt(ctx, a->attn_O, Wbuf + lb + pl->loff_wo, a->x_mid, N, d, d, sh_wo, 0U);
-        launch_vec_add(ctx, cur_x, a->x_mid, a->x_mid, N * d);
-
-        if (cfg.no_reentry == 0U) {
-            uint32_t tgx = (d < 64U) ? d : 64U;
-            prod_reentry_btap_fwd<<<dim3(ceil_div_u32(d, tgx), T, B_seq), dim3(tgx, 1U, 1U)>>>(
-                a->x_mid, a->H_prev, make_cfg6(B_seq, T, d, 1U), ctx->err_buf, mb->doc_start);
-            launch_halfone_blend(ctx, a->x_mid, a->H_prev, a->f1_in, N * d);
-            launch_norm_fwd(ctx, a->f1_in, Wbuf + lb + pl->loff_g2, a->f1_n2, a->f1_n2_raw, a->f1_n2_sabs, N, d, use_rms);
-        } else {
-            launch_norm_fwd(ctx, a->x_mid, Wbuf + lb + pl->loff_g2, a->f1_n2, a->f1_n2_raw, a->f1_n2_sabs, N, d, use_rms);
-        }
-
-        launch_gemm_nt(ctx, a->f1_n2, Wbuf + lb + pl->loff_wg, a->f1_gate, N, df, d, sh_lin, 0U);
-        launch_gemm_nt_reuseA(ctx, a->f1_n2, Wbuf + lb + pl->loff_wu, a->f1_up, N, df, d, sh_lin, 0U);
-        launch_glu_fwd(ctx, cfg.arch_mode, use_swiglu, a->f1_gate, a->f1_up, a->f1_glu, N * df);
-
-        if (ctx->use_pos16 == 2U || ctx->use_pos16 == 3U) {
-            launch_gemm_nt_b24(ctx, a->f1_glu, Wbuf + lb + pl->loff_wd, a->z1, N, d, df, sh_wd, 0U);
-        } else {
-            launch_gemm_nt(ctx, a->f1_glu, Wbuf + lb + pl->loff_wd, a->z1, N, d, df, sh_wd, 0U);
-        }
-
-        if (cfg.ffn_acts == 1U) {
-            launch_vec_add(ctx, a->x_mid, a->z1, next_x, N * d);
-        } else {
-            launch_halfone_blend(ctx, a->x_mid, a->z1, a->m2, N * d);
-            if (cfg.no_reentry == 0U) {
-                launch_halfone_blend(ctx, a->m2, a->H_prev, a->f2_in, N * d);
-                launch_norm_fwd(ctx, a->f2_in, Wbuf + lb + pl->loff_g2, a->f2_n2, a->f2_n2_raw, a->f2_n2_sabs, N, d, use_rms);
-            } else {
-                launch_norm_fwd(ctx, a->m2, Wbuf + lb + pl->loff_g2, a->f2_n2, a->f2_n2_raw, a->f2_n2_sabs, N, d, use_rms);
-            }
-            launch_gemm_nt(ctx, a->f2_n2, Wbuf + lb + pl->loff_wg, a->f2_gate, N, df, d, sh_lin, 0U);
-            launch_gemm_nt_reuseA(ctx, a->f2_n2, Wbuf + lb + pl->loff_wu, a->f2_up, N, df, d, sh_lin, 0U);
-            launch_glu_fwd(ctx, cfg.arch_mode, use_swiglu, a->f2_gate, a->f2_up, a->f2_glu, N * df);
-            if (ctx->use_pos16 == 2U || ctx->use_pos16 == 3U) {
-                launch_gemm_nt_b24(ctx, a->f2_glu, Wbuf + lb + pl->loff_wd, a->z2_raw, N, d, df, sh_wd, 0U);
-            } else {
-                launch_gemm_nt(ctx, a->f2_glu, Wbuf + lb + pl->loff_wd, a->z2_raw, N, d, df, sh_wd, 0U);
-            }
-            launch_halfone_blend(ctx, a->z1, a->z2_raw, a->z2, N * d);
-            launch_vec_add(ctx, a->x_mid, a->z2, next_x, N * d);
-        }
+        run_layer_forward(ctx, mb, Wbuf, l, cur_x, next_x);
     }
 
     launch_norm_fwd(ctx, mb->x_final, (fixed_gf != 0U) ? mb->ones_d : (Wbuf + pl->off_gf),
@@ -1188,8 +1282,13 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
         launch_zero(mb->G, (uint32_t)pl->total_params);
     }
 
-    launch_gemm_nn_b24(ctx, mb->dlogits, mb->W + pl->off_Wout, mb->dn_tmp, N, d, cfg.V, cfg.logit_shift, 0U);
-    launch_gemm_tn_b24(ctx, mb->dlogits, mb->nf_out, mb->G + pl->off_Wout, N, cfg.V, d, cfg.logit_shift, 1U);
+    if (ctx->use_pos16 >= 6U) {
+        launch_gemm_nn(ctx, mb->dlogits, mb->W + pl->off_Wout, mb->dn_tmp, N, d, cfg.V, cfg.logit_shift, 0U);
+        launch_gemm_tn(ctx, mb->dlogits, mb->nf_out, mb->G + pl->off_Wout, N, cfg.V, d, cfg.logit_shift, 1U);
+    } else {
+        launch_gemm_nn_b24(ctx, mb->dlogits, mb->W + pl->off_Wout, mb->dn_tmp, N, d, cfg.V, cfg.logit_shift, 0U);
+        launch_gemm_tn_b24(ctx, mb->dlogits, mb->nf_out, mb->G + pl->off_Wout, N, cfg.V, d, cfg.logit_shift, 1U);
+    }
 
     launch_norm_bwd(ctx, mb->dn_tmp, mb->nf_raw,
                     (fixed_gf != 0U) ? mb->ones_d : (mb->W + pl->off_gf), mb->nf_sabs,
@@ -1199,6 +1298,10 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
         uint32_t l = (cfg.L - 1U) - rev;
         LayerActs *a = &mb->acts[l];
         size_t lb = pl->layer_base[l];
+
+        if (ctx->use_grad_ckpt != 0U && rev > 0U) {
+            run_layer_forward(ctx, mb, mb->W, l, a->x_in, nullptr);
+        }
 
         launch_copy(mb->dx, mb->dx_mid, N * d);
         launch_zero(mb->dH, N * d);
@@ -1216,7 +1319,7 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
             } else {
                 launch_gemm_nn(ctx, mb->dz2_raw, mb->W + lb + pl->loff_wd, mb->df_glu, N, df, d, sh_wd, 0U);
             }
-            if (ctx->use_pos16 >= 2U) {
+            if (ctx->use_pos16 >= 2U && ctx->use_pos16 <= 5U) {
                 launch_gemm_tn_b24(ctx, mb->dz2_raw, a->f2_glu, mb->G + lb + pl->loff_wd, N, d, df, sh_wd, 1U);
             } else {
                 launch_gemm_tn(ctx, mb->dz2_raw, a->f2_glu, mb->G + lb + pl->loff_wd, N, d, df, sh_wd, 1U);
@@ -1252,7 +1355,7 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
         } else {
             launch_gemm_nn(ctx, mb->dz1, mb->W + lb + pl->loff_wd, mb->df_glu, N, df, d, sh_wd, 0U);
         }
-        if (ctx->use_pos16 >= 2U) {
+        if (ctx->use_pos16 >= 2U && ctx->use_pos16 <= 5U) {
             launch_gemm_tn_b24(ctx, mb->dz1, a->f1_glu, mb->G + lb + pl->loff_wd, N, d, df, sh_wd, 1U);
         } else {
             launch_gemm_tn(ctx, mb->dz1, a->f1_glu, mb->G + lb + pl->loff_wd, N, d, df, sh_wd, 1U);
@@ -1288,27 +1391,49 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
         if (ctx->use_pos16 != 0U && ctx->use_pos16 != 5U && a->P_u16 != nullptr &&
             T >= 32U && (T & 31U) == 0U && dh >= 32U && (dh & 31U) == 0U) {
             uint32_t BH = B_seq * H;
+            bool attn_mma = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U);
             launch_pos16_pack_bthd(ctx, mb->dO, B_seq, T, H, dh, ctx->attn_DO_pos, ctx->attn_sumQ, ctx->attn_metaDO);
             launch_pos16_pack_bthd(ctx, a->V, B_seq, T, H, dh, ctx->attn_V_pos, ctx->attn_sumK, ctx->attn_metaV);
-            prod_attn_qk_pos16<<<dim3(T / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
-                (const u16x4_t *)ctx->attn_DO_pos, (const u16x4_t *)ctx->attn_V_pos,
-                ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaDO, ctx->attn_metaV,
-                mb->dS_attn, make_cfg6(BH, T, dh, 0U), ctx->err_buf);
+            if (attn_mma) {
+                prod_attn_qk_pos16_mma_u8<<<dim3(T / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
+                    (const u16x4_t *)ctx->attn_DO_pos, (const u16x4_t *)ctx->attn_V_pos,
+                    ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaDO, ctx->attn_metaV,
+                    mb->dS_attn, make_cfg6(BH, T, dh, 0U), ctx->err_buf);
+            } else {
+                prod_attn_qk_pos16<<<dim3(T / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
+                    (const u16x4_t *)ctx->attn_DO_pos, (const u16x4_t *)ctx->attn_V_pos,
+                    ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaDO, ctx->attn_metaV,
+                    mb->dS_attn, make_cfg6(BH, T, dh, 0U), ctx->err_buf);
+            }
             prod_pos16_zero_meta<<<dim3(1U, 1U, 1U), dim3(4U, 1U, 1U)>>>(ctx->attn_metaDS);
             prod_attn_ds_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
                 a->P_attn, a->R_attn, mb->dS_attn, ctx->attn_metaDS, make_cfg6(BH, T, H), ctx->err_buf, mb->doc_start);
             prod_attn_pack_ds_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
                 mb->dS_attn, ctx->attn_metaDS, ctx->attn_DS_pos, make_cfg6(BH, T), ctx->err_buf);
             launch_pos16_pack_bthd(ctx, a->K, B_seq, T, H, dh, ctx->attn_K_pos, ctx->attn_sumK, ctx->attn_metaK);
-            prod_attn_bwd_dq_pos16<<<dim3(dh / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
-                (const u16x4_t *)ctx->attn_DS_pos, (const u16x4_t *)ctx->attn_K_pos,
-                ctx->attn_metaDS, ctx->attn_metaK, mb->dQ, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
+            if (attn_mma) {
+                prod_attn_bwd_dq_pos16_mma_u8<<<dim3(dh / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
+                    (const u16x4_t *)ctx->attn_DS_pos, (const u16x4_t *)ctx->attn_K_pos,
+                    ctx->attn_metaDS, ctx->attn_metaK, mb->dQ, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
+            } else {
+                prod_attn_bwd_dq_pos16<<<dim3(dh / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
+                    (const u16x4_t *)ctx->attn_DS_pos, (const u16x4_t *)ctx->attn_K_pos,
+                    ctx->attn_metaDS, ctx->attn_metaK, mb->dQ, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
+            }
             launch_pos16_pack_bthd(ctx, a->Q, B_seq, T, H, dh, ctx->attn_Q_pos, ctx->attn_sumQ, ctx->attn_metaQ);
-            prod_attn_bwd_kv_pos16<<<dim3(dh / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
-                (const u16x4_t *)ctx->attn_DS_pos, (const u16x4_t *)a->P_u16,
-                (const u16x4_t *)ctx->attn_Q_pos, (const u16x4_t *)ctx->attn_DO_pos,
-                ctx->attn_metaDS, ctx->attn_metaQ, ctx->attn_metaDO,
-                mb->dK, mb->dV, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
+            if (attn_mma) {
+                prod_attn_bwd_kv_pos16_mma_u8<<<dim3(dh / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
+                    (const u16x4_t *)ctx->attn_DS_pos, (const u16x4_t *)a->P_u16,
+                    (const u16x4_t *)ctx->attn_Q_pos, (const u16x4_t *)ctx->attn_DO_pos,
+                    ctx->attn_metaDS, ctx->attn_metaQ, ctx->attn_metaDO,
+                    mb->dK, mb->dV, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
+            } else {
+                prod_attn_bwd_kv_pos16<<<dim3(dh / 32U, T / 32U, BH), dim3(16U, 16U, 1U)>>>(
+                    (const u16x4_t *)ctx->attn_DS_pos, (const u16x4_t *)a->P_u16,
+                    (const u16x4_t *)ctx->attn_Q_pos, (const u16x4_t *)ctx->attn_DO_pos,
+                    ctx->attn_metaDS, ctx->attn_metaQ, ctx->attn_metaDO,
+                    mb->dK, mb->dV, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
+            }
         } else {
             prod_causal_attn_bwd_q<<<dim3(T, H, B_seq), dim3(64U, 1U, 1U)>>>(
                 a->Q, a->K, a->V, mb->dO, a->P_attn, a->R_attn, mb->dS_attn, mb->dQ,
@@ -1586,16 +1711,17 @@ static uint32_t run_app(const CliArgs &args) {
 
     CudaCtx ctx;
     init_cuda_ctx(&ctx);
-    ctx.use_pos16  = os_parse_u32(os_get_arg(args, "--pos16", "0"));
-    ctx.use_dp4a   = os_parse_u32(os_get_arg(args, "--dp4a", "0"));
-    ctx.use_mma_u8 = os_parse_u32(os_get_arg(args, "--mma-u8", "0"));
+    ctx.use_pos16     = os_parse_u32(os_get_arg(args, "--pos16", "0"));
+    ctx.use_dp4a      = os_parse_u32(os_get_arg(args, "--dp4a", "0"));
+    ctx.use_mma_u8    = os_parse_u32(os_get_arg(args, "--mma-u8", "0"));
+    ctx.use_grad_ckpt = os_parse_u32(os_get_arg(args, "--grad-ckpt", "0"));
 
     if (os_has_flag(args, "--check-mma-parity")) {
         if (ctx.sm_major < 8U) {
             os_write_err("ERR: --check-mma-parity requires sm_80+ (detected sm_major=" + os_u64_str(ctx.sm_major) + ")\n");
             return 1U;
         }
-        /* 1. Direct non-multiple-of-64 GEMM test (S=1 and Split-K S=4) */
+        /* 1. Direct non-multiple-of-128 GEMM test (S=1 and Split-K) comparing scalar pos16 vs planar mma128 */
         const uint32_t M = 137U, N = 263U, K = 1024U, K_pad = 1024U;
         uint64_t *dA = dev_alloc_u64((size_t)M * K);
         uint64_t *dB = dev_alloc_u64((size_t)N * K);
@@ -1617,6 +1743,10 @@ static uint32_t run_app(const CliArgs &args) {
         ctx.use_pos16 = 5U;
         ctx.pos_A     = dev_alloc_u16((size_t)M * K_pad);
         ctx.pos_B     = dev_alloc_u16((size_t)N * K_pad);
+        ctx.pos_A_hi  = dev_alloc_u32(((size_t)M * K_pad) >> 2U);
+        ctx.pos_A_lo  = dev_alloc_u32(((size_t)M * K_pad) >> 2U);
+        ctx.pos_B_hi  = dev_alloc_u32(((size_t)N * K_pad) >> 2U);
+        ctx.pos_B_lo  = dev_alloc_u32(((size_t)N * K_pad) >> 2U);
         ctx.pos_sumA  = dev_alloc_u32(M);
         ctx.pos_sumB  = dev_alloc_u32(N);
         ctx.pos_metaA = dev_alloc_u32(M + 4U);
@@ -1624,12 +1754,14 @@ static uint32_t run_app(const CliArgs &args) {
         ctx.pos_part_cap = 8U * (size_t)M * (size_t)N;
         ctx.pos_part  = dev_alloc_u64(ctx.pos_part_cap);
 
-        launch_pos16_pack_rows(&ctx, dA, M, K, K_pad, ctx.pos_A, ctx.pos_sumA, ctx.pos_metaA);
-        launch_pos16_pack_rows(&ctx, dB, N, K, K_pad, ctx.pos_B, ctx.pos_sumB, ctx.pos_metaB);
-
         ctx.use_dp4a = 0U; ctx.use_mma_u8 = 0U;
+        launch_pos16_pack_rows(&ctx, dA, M, K, K_pad, ctx.pos_A, ctx.pos_A_hi, ctx.pos_A_lo, ctx.pos_sumA, ctx.pos_metaA);
+        launch_pos16_pack_rows(&ctx, dB, N, K, K_pad, ctx.pos_B, ctx.pos_B_hi, ctx.pos_B_lo, ctx.pos_sumB, ctx.pos_metaB);
         launch_pos16_matmul_nt(&ctx, dC_ref, M, N, K_pad, 5U, 6U, 0U);
+
         ctx.use_dp4a = 0U; ctx.use_mma_u8 = 1U;
+        launch_pos16_pack_rows(&ctx, dA, M, K, K_pad, ctx.pos_A, ctx.pos_A_hi, ctx.pos_A_lo, ctx.pos_sumA, ctx.pos_metaA);
+        launch_pos16_pack_rows(&ctx, dB, N, K, K_pad, ctx.pos_B, ctx.pos_B_hi, ctx.pos_B_lo, ctx.pos_sumB, ctx.pos_metaB);
         launch_pos16_matmul_nt(&ctx, dC_mma, M, N, K_pad, 5U, 6U, 0U);
         launch_pos16_matmul_nt(&ctx, dC_sk,  M, N, K_pad, 5U, 6U, 1U);
         sync_and_check("check_mma_gemm");
@@ -1644,15 +1776,16 @@ static uint32_t run_app(const CliArgs &args) {
             if (hRef[i] != hSk[i])  splitk_diffs += 1ULL;
         }
 
-        /* 2. Full mini-Transformer forward + backward bit-exactness test (pos16=5) */
+        /* 2. Full mini-Transformer forward + backward parity with pos16=4 (tests mma128 GEMMs + ALL 4 mma_u8 attention kernels!) */
         ModelCfg cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.d = 128U; cfg.L = 2U; cfg.H = 4U; cfg.d_ffn = 256U; cfg.T = 32U; cfg.V = 256U;
         cfg.score_shift = qk_score_shift(cfg.d / cfg.H);
         cfg.logit_shift = half_depth_shift(cfg.d);
-        cfg.opt_mode = 3U; cfg.k1 = 3U; cfg.k2 = 5U; cfg.step_policy = 8U;
+        cfg.opt_mode = 3U; cfg.k1 = 3U; cfg.k2 = 5U; cfg.step_policy = 3U;
         cfg.arch_mode = 3U; cfg.ffn_acts = 1U; cfg.zero_init_proj = 0U; cfg.wd_off = 4U;
         cfg.doc_iso = 1U; cfg.no_reentry = 1U; cfg.v21_flags = 15U;
+        ctx.use_pos16 = 4U; ctx.use_grad_ckpt = 0U;
         ModelBuffers mb;
         alloc_model_buffers(&ctx, cfg, 4U, phaseFileArg, phaseDir, 1U, &mb);
         for (uint32_t i = 0U; i < mb.N_tok; ++i) {
@@ -1677,13 +1810,35 @@ static uint32_t run_app(const CliArgs &args) {
         }
         uint64_t loss_diffs = ((lo0 != lo1) ? 1ULL : 0ULL) + ((hi0 != hi1) ? 1ULL : 0ULL);
 
-        /* 3. Pure-SFT Hermite smooth cosine schedule smoke check (5 steps, ef=0) */
+        /* 3. Exact 0-bit parity of --grad-ckpt 1 vs 0 on pos16=6 (full per-row u8x8 everywhere!) */
+        ctx.use_pos16 = 6U; ctx.use_mma_u8 = 1U; ctx.use_grad_ckpt = 0U;
+        uint64_t lo6a = 0ULL, hi6a = 0ULL, lo6b = 0ULL, hi6b = 0ULL;
+        run_forward(&ctx, &mb, mb.W, 1U, &lo6a, &hi6a);
+        run_backward(&ctx, &mb, 1U);
+        std::vector<uint64_t> gP6(mb.pl.total_params);
+        os_cuda_check(cudaMemcpy(gP6.data(), mb.G, gP6.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gP6");
+
+        ctx.use_grad_ckpt = 1U;
+        ModelBuffers mbC;
+        alloc_model_buffers(&ctx, cfg, 4U, phaseFileArg, phaseDir, 1U, &mbC);
+        mbC.h_tokens = mb.h_tokens; mbC.h_targets = mb.h_targets;
+        run_forward(&ctx, &mbC, mbC.W, 1U, &lo6b, &hi6b);
+        run_backward(&ctx, &mbC, 1U);
+        std::vector<uint64_t> gCk(mbC.pl.total_params);
+        os_cuda_check(cudaMemcpy(gCk.data(), mbC.G, gCk.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gCk");
+        uint64_t ckpt_grad_diffs = 0ULL;
+        for (size_t i = 0U; i < gP6.size(); ++i) {
+            if (gP6[i] != gCk[i]) ckpt_grad_diffs += 1ULL;
+        }
+        uint64_t ckpt_loss_diffs = ((lo6a != lo6b) ? 1ULL : 0ULL) + ((hi6a != hi6b) ? 1ULL : 0ULL);
+
+        /* 4. Pure-SFT Hermite smooth cosine schedule smoke check (5 steps, step_policy=3, pos16=6, grad_ckpt=1, ef=0) */
         for (uint32_t s = 1U; s <= 5U; ++s) {
-            run_forward(&ctx, &mb, mb.W, 1U, &lo1, &hi1);
-            run_backward(&ctx, &mb, 1U);
-            launch_opt_dir(&ctx, &mb, s, 0U);
+            run_forward(&ctx, &mbC, mbC.W, 1U, &lo6b, &hi6b);
+            run_backward(&ctx, &mbC, 1U);
+            launch_opt_dir(&ctx, &mbC, s, 0U);
             uint32_t eta_q24 = dyadic_hermite_schedule_q24(1007U, 10066U, 2U, 5U, s);
-            apply_hermite_step_q24(&ctx, &mb, mb.W, eta_q24);
+            apply_hermite_step_q24(&ctx, &mbC, mbC.W, eta_q24);
         }
         sync_and_check("check_hermite_smoke");
 
@@ -1692,12 +1847,16 @@ static uint32_t run_app(const CliArgs &args) {
                      " sm_major=" + os_u64_str(ctx.sm_major) +
                      " gemm_diffs=" + os_u64_str(gemm_diffs) +
                      " splitk_diffs=" + os_u64_str(splitk_diffs) +
-                     " loss_diffs=" + os_u64_str(loss_diffs) +
-                     " grad_diffs=" + os_u64_str(grad_diffs) +
+                     " attn_loss_diffs=" + os_u64_str(loss_diffs) +
+                     " attn_grad_diffs=" + os_u64_str(grad_diffs) +
+                     " ckpt_loss_diffs=" + os_u64_str(ckpt_loss_diffs) +
+                     " ckpt_grad_diffs=" + os_u64_str(ckpt_grad_diffs) +
                      " total_grads=" + os_u64_str(gRef.size()) +
-                     " hermite_step5_loss=[" + os_q40_decimal6(lo1) + "," + os_q40_decimal6(hi1) + "]" +
+                     " hermite_p6_step5_loss=[" + os_q40_decimal6(lo6b) + "," + os_q40_decimal6(hi6b) + "]" +
                      " ef=" + os_u64_str(ef) + "\n");
-        return (ef == 0U && gemm_diffs == 0ULL && splitk_diffs == 0ULL && loss_diffs == 0ULL && grad_diffs == 0ULL) ? 0U : 1U;
+        return (ef == 0U && gemm_diffs == 0ULL && splitk_diffs == 0ULL &&
+                loss_diffs == 0ULL && grad_diffs == 0ULL &&
+                ckpt_loss_diffs == 0ULL && ckpt_grad_diffs == 0ULL) ? 0U : 1U;
     }
 
     if (os_has_flag(args, "--check-v21-parity")) {
@@ -2014,7 +2173,7 @@ static uint32_t run_app(const CliArgs &args) {
                      " d_ffn=" + os_u64_str(cfg.d_ffn) + " T=" + os_u64_str(cfg.T) + " V=" + os_u64_str(cfg.V) +
                      " params=" + os_u64_str(mb.pl.total_params) + " B_seq=" + os_u64_str(B_seq) +
                      " pos16=" + os_u64_str(ctx.use_pos16) + " dp4a=" + os_u64_str(ctx.use_dp4a) +
-                     " mma_u8=" + os_u64_str(ctx.use_mma_u8) +
+                     " mma_u8=" + os_u64_str(ctx.use_mma_u8) + " grad_ckpt=" + os_u64_str(ctx.use_grad_ckpt) +
                      " loss=[" + os_q40_decimal6(lo) + "," + os_q40_decimal6(hi) + "]" +
                      " tok_per_sec=" + os_u64_str(tok_per_sec) +
                      " fwd_ms=" + os_u64_str((fwd_ns / iters) / 1000000ULL) +
@@ -2358,7 +2517,8 @@ static uint32_t run_app(const CliArgs &args) {
                      " k2=" + os_u64_str(cfg.k2) + " wd_off=" + os_u64_str(cfg.wd_off) +
                      " doc_iso=" + os_u64_str(cfg.doc_iso) + " no_reentry=" + os_u64_str(cfg.no_reentry) +
                      " v21=" + os_u64_str(cfg.v21_flags) + " pos16=" + os_u64_str(ctx.use_pos16) +
-                     " dp4a=" + os_u64_str(ctx.use_dp4a) + " mma_u8=" + os_u64_str(ctx.use_mma_u8) + " sel_pos16=" + os_u64_str(sel_pos16) +
+                     " dp4a=" + os_u64_str(ctx.use_dp4a) + " mma_u8=" + os_u64_str(ctx.use_mma_u8) +
+                     " grad_ckpt=" + os_u64_str(ctx.use_grad_ckpt) + " sel_pos16=" + os_u64_str(sel_pos16) +
                      " B_seq=" + os_u64_str(B_seq) + " dir_accum=" + os_u64_str(dir_accum) +
                      " sel_accum=" + os_u64_str(sel_accum) + " disjoint=" + os_u64_str(disjoint) +
                      " win_steps=" + os_u64_str(win_steps) + " steps=" + os_u64_str(steps) +
