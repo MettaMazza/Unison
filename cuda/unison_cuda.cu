@@ -184,9 +184,28 @@ typedef struct {
     uint32_t use_dp4a;
     uint32_t use_mma_u8;
     uint32_t use_grad_ckpt;
+    uint32_t profile_on;
     uint32_t sm_major;
+    uint64_t p_pack_ns;
+    uint64_t p_gemm_ns;
+    uint64_t p_attn_mm_ns;
+    uint64_t p_attn_sf_ns;
+    uint64_t p_norm_ns;
+    uint64_t p_loss_ns;
     uint32_t *err_buf;
 } CudaCtx;
+
+static inline uint64_t prof_begin(CudaCtx *ctx) {
+    if (ctx->profile_on == 0U) return 0ULL;
+    os_cuda_check(cudaDeviceSynchronize(), "prof_begin");
+    return os_now_ns();
+}
+
+static inline void prof_end(CudaCtx *ctx, uint64_t t0, uint64_t *bucket) {
+    if (ctx->profile_on == 0U) return;
+    os_cuda_check(cudaDeviceSynchronize(), "prof_end");
+    *bucket += (os_now_ns() - t0);
+}
 
 static void init_cuda_ctx(CudaCtx *ctx) {
     os_cuda_check(cudaSetDevice(0), "cudaSetDevice");
@@ -208,6 +227,10 @@ static void init_cuda_ctx(CudaCtx *ctx) {
     ctx->use_dp4a = 0U;
     ctx->use_mma_u8 = 0U;
     ctx->use_grad_ckpt = 0U;
+    ctx->profile_on = 0U;
+    ctx->p_pack_ns = 0ULL; ctx->p_gemm_ns = 0ULL;
+    ctx->p_attn_mm_ns = 0ULL; ctx->p_attn_sf_ns = 0ULL;
+    ctx->p_norm_ns = 0ULL; ctx->p_loss_ns = 0ULL;
     ctx->err_buf = dev_alloc_u32(1U);
 }
 
@@ -742,6 +765,7 @@ static inline uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
 
 static void launch_pos16_pack_rows(CudaCtx *ctx, const uint64_t *X, uint32_t R, uint32_t C, uint32_t C_pad,
                                    uint16_t *dstPos, uint32_t *dstHi, uint32_t *dstLo, uint32_t *dstSum, uint32_t *meta) {
+    uint64_t tp = prof_begin(ctx);
     bool use_planar = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && dstHi != nullptr && dstLo != nullptr);
     if (ctx->use_pos16 >= 4U) {
         if (use_planar) {
@@ -751,6 +775,7 @@ static void launch_pos16_pack_rows(CudaCtx *ctx, const uint64_t *X, uint32_t R, 
             prod_pos16_pack_rows_perrow<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
                 X, meta, dstPos, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
         }
+        prof_end(ctx, tp, &ctx->p_pack_ns);
         return;
     }
     prod_pos16_zero_meta<<<dim3(1U, 1U, 1U), dim3(4U, 1U, 1U)>>>(meta);
@@ -767,11 +792,13 @@ static void launch_pos16_pack_rows(CudaCtx *ctx, const uint64_t *X, uint32_t R, 
         prod_pos16_pack_rows<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
             X, meta, dstPos, dstSum, make_cfg6(R, C, C_pad), ctx->err_buf);
     }
+    prof_end(ctx, tp, &ctx->p_pack_ns);
 }
 
 static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R, uint32_t C, uint32_t C_pad,
                                     uint16_t *dstPos, uint32_t *dstHi, uint32_t *dstLo, uint32_t *dstSum, uint32_t *meta,
                                     uint32_t per_row) {
+    uint64_t tp = prof_begin(ctx);
     bool use_planar = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && dstHi != nullptr && dstLo != nullptr);
     if (use_planar) {
         uint32_t z_meta = (per_row != 0U) ? R : 4U;
@@ -793,6 +820,7 @@ static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R,
         }
         prod_pos16_pack_trans_u8<<<dim3(C_pad / 32U, ceil_div_u32(R, 32U), 1U), dim3(32U, 8U, 1U)>>>(
             X, meta, dstHi, dstLo, dstSum, make_cfg6(R, C, C_pad, per_row), ctx->err_buf);
+        prof_end(ctx, tp, &ctx->p_pack_ns);
         return;
     }
     prod_pos16_zero_meta<<<dim3(1U, 1U, 1U), dim3(4U, 1U, 1U)>>>(meta);
@@ -806,10 +834,12 @@ static void launch_pos16_pack_trans(CudaCtx *ctx, const uint64_t *X, uint32_t R,
         X, meta, dstPos, make_cfg6(R, C, C_pad), ctx->err_buf);
     prod_pos16_rowsum<<<dim3(R, 1U, 1U), dim3(256U, 1U, 1U)>>>(
         (const u16x4_t *)dstPos, dstSum, make_cfg6(R, C_pad));
+    prof_end(ctx, tp, &ctx->p_pack_ns);
 }
 
 static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32_t N, uint32_t K_pad,
                                    uint32_t extra_sh, uint32_t accum, uint32_t allow_splitk) {
+    uint64_t tp = prof_begin(ctx);
     bool use_mma128 = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U && ctx->pos_A_hi != nullptr && ctx->pos_B_hi != nullptr);
     uint32_t gx = (N + 63U) / 64U;
     uint32_t gy = use_mma128 ? ((M + 127U) / 128U) : ((M + 63U) / 64U);
@@ -860,6 +890,7 @@ static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32
                 C, make_cfg6(M, N, K_pad, extra_sh, accum), ctx->err_buf);
         }
     }
+    prof_end(ctx, tp, &ctx->p_gemm_ns);
 }
 
 static void launch_pos16_pack_bthd(CudaCtx *ctx, const uint64_t *X, uint32_t B_seq, uint32_t T, uint32_t H, uint32_t dh,
@@ -1027,6 +1058,7 @@ static void launch_glu_bwd(CudaCtx *ctx, uint32_t arch_mode, uint32_t use_swiglu
 static void launch_norm_fwd(CudaCtx *ctx, const uint64_t *x, const uint64_t *gamma,
                             uint64_t *y, uint64_t *y_raw, uint64_t *stat_buf,
                             uint32_t N, uint32_t d, uint32_t use_rms) {
+    uint64_t tp = prof_begin(ctx);
     if (use_rms != 0U) {
         prod_rms_norm_fwd<<<dim3(N, 1U, 1U), dim3(64U, 1U, 1U)>>>(
             x, gamma, y, y_raw, stat_buf, make_cfg6(N, d), ctx->err_buf);
@@ -1034,6 +1066,7 @@ static void launch_norm_fwd(CudaCtx *ctx, const uint64_t *x, const uint64_t *gam
         prod_l1_norm_fwd<<<dim3(N, 1U, 1U), dim3(64U, 1U, 1U)>>>(
             x, gamma, y, y_raw, stat_buf, make_cfg6(N, d), ctx->err_buf);
     }
+    prof_end(ctx, tp, &ctx->p_norm_ns);
 }
 
 static void launch_norm_bwd(CudaCtx *ctx, const uint64_t *dy, const uint64_t *y_raw,
@@ -1136,6 +1169,7 @@ static void run_layer_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wb
         T >= 32U && (T & 31U) == 0U && dh >= 32U && (dh & 31U) == 0U) {
         uint32_t BH = B_seq * H;
         bool attn_mma = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U);
+        uint64_t ta1 = prof_begin(ctx);
         launch_pos16_pack_bthd(ctx, a->Q, B_seq, T, H, dh, ctx->attn_Q_pos, ctx->attn_sumQ, ctx->attn_metaQ);
         launch_pos16_pack_bthd(ctx, a->K, B_seq, T, H, dh, ctx->attn_K_pos, ctx->attn_sumK, ctx->attn_metaK);
         if (attn_mma) {
@@ -1149,8 +1183,12 @@ static void run_layer_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wb
                 ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaQ, ctx->attn_metaK,
                 a->R_attn, make_cfg6(BH, T, dh, cfg.score_shift), ctx->err_buf);
         }
+        prof_end(ctx, ta1, &ctx->p_attn_mm_ns);
+        uint64_t ta2 = prof_begin(ctx);
         prod_attn_softmax_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
             a->P_attn, a->R_attn, a->P_u16, make_cfg6(BH, T, H), ctx->err_buf, mb->doc_start);
+        prof_end(ctx, ta2, &ctx->p_attn_sf_ns);
+        uint64_t ta3 = prof_begin(ctx);
         launch_pos16_pack_bthd(ctx, a->V, B_seq, T, H, dh, ctx->attn_V_pos, ctx->attn_sumQ, ctx->attn_metaV);
         if (attn_mma) {
             prod_attn_pv_pos16_mma_u8<<<dim3(dh / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
@@ -1161,6 +1199,7 @@ static void run_layer_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wb
                 (const u16x4_t *)a->P_u16, (const u16x4_t *)ctx->attn_V_pos, ctx->attn_metaV,
                 a->attn_O, make_cfg6(B_seq, T, H, dh), ctx->err_buf);
         }
+        prof_end(ctx, ta3, &ctx->p_attn_mm_ns);
     } else {
         prod_causal_attn_fwd<<<dim3(T, H, B_seq), dim3(64U, 1U, 1U)>>>(
             a->Q, a->K, a->V, a->attn_O, a->P_attn, a->R_attn,
@@ -1241,9 +1280,11 @@ static void run_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
     launch_norm_fwd(ctx, mb->x_final, (fixed_gf != 0U) ? mb->ones_d : (Wbuf + pl->off_gf),
                     mb->nf_out, mb->nf_raw, mb->nf_sabs, N, d, use_rms);
     launch_gemm_nt(ctx, mb->nf_out, Wbuf + pl->off_Wout, mb->logits, N, cfg.V, d, cfg.logit_shift, 0U);
+    uint64_t tl = prof_begin(ctx);
     prod_loss_and_logit_grad_tg<<<dim3(N, 1U, 1U), dim3(256U, 1U, 1U)>>>(
         mb->logits, mb->targets_buf, mb->dlogits, mb->loss_lo, mb->loss_hi,
         make_cfg6(N, cfg.V, compute_grad), ctx->err_buf);
+    prof_end(ctx, tl, &ctx->p_loss_ns);
     sync_and_check("run_forward");
 
     os_cuda_check(cudaMemcpy(mb->h_loss_lo.data(), mb->loss_lo, (size_t)N * sizeof(uint64_t), cudaMemcpyDeviceToHost), "copy loss_lo");
@@ -1392,6 +1433,7 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
             T >= 32U && (T & 31U) == 0U && dh >= 32U && (dh & 31U) == 0U) {
             uint32_t BH = B_seq * H;
             bool attn_mma = (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U);
+            uint64_t tb1 = prof_begin(ctx);
             launch_pos16_pack_bthd(ctx, mb->dO, B_seq, T, H, dh, ctx->attn_DO_pos, ctx->attn_sumQ, ctx->attn_metaDO);
             launch_pos16_pack_bthd(ctx, a->V, B_seq, T, H, dh, ctx->attn_V_pos, ctx->attn_sumK, ctx->attn_metaV);
             if (attn_mma) {
@@ -1405,11 +1447,15 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
                     ctx->attn_sumQ, ctx->attn_sumK, ctx->attn_metaDO, ctx->attn_metaV,
                     mb->dS_attn, make_cfg6(BH, T, dh, 0U), ctx->err_buf);
             }
+            prof_end(ctx, tb1, &ctx->p_attn_mm_ns);
+            uint64_t tb2 = prof_begin(ctx);
             prod_pos16_zero_meta<<<dim3(1U, 1U, 1U), dim3(4U, 1U, 1U)>>>(ctx->attn_metaDS);
             prod_attn_ds_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
                 a->P_attn, a->R_attn, mb->dS_attn, ctx->attn_metaDS, make_cfg6(BH, T, H), ctx->err_buf, mb->doc_start);
             prod_attn_pack_ds_pos16<<<dim3(T, BH, 1U), dim3(64U, 1U, 1U)>>>(
                 mb->dS_attn, ctx->attn_metaDS, ctx->attn_DS_pos, make_cfg6(BH, T), ctx->err_buf);
+            prof_end(ctx, tb2, &ctx->p_attn_sf_ns);
+            uint64_t tb3 = prof_begin(ctx);
             launch_pos16_pack_bthd(ctx, a->K, B_seq, T, H, dh, ctx->attn_K_pos, ctx->attn_sumK, ctx->attn_metaK);
             if (attn_mma) {
                 prod_attn_bwd_dq_pos16_mma_u8<<<dim3(dh / 32U, T / 32U, BH), dim3(128U, 1U, 1U)>>>(
@@ -1434,6 +1480,7 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
                     ctx->attn_metaDS, ctx->attn_metaQ, ctx->attn_metaDO,
                     mb->dK, mb->dV, make_cfg6(B_seq, T, H, dh, cfg.score_shift), ctx->err_buf);
             }
+            prof_end(ctx, tb3, &ctx->p_attn_mm_ns);
         } else {
             prod_causal_attn_bwd_q<<<dim3(T, H, B_seq), dim3(64U, 1U, 1U)>>>(
                 a->Q, a->K, a->V, mb->dO, a->P_attn, a->R_attn, mb->dS_attn, mb->dQ,
@@ -2151,6 +2198,7 @@ static uint32_t run_app(const CliArgs &args) {
         run_backward(&ctx, &mb, 1U);
         (void)compute_optimizer_direction(&ctx, &mb, 1U);
 
+        uint32_t prof_req = os_parse_u32(os_get_arg(args, "--profile-bench", "0"));
         uint64_t fwd_ns = 0ULL, bwd_ns = 0ULL, opt_ns = 0ULL;
         uint64_t t0 = os_now_ns();
         uint32_t iters = 3U;
@@ -2180,6 +2228,34 @@ static uint32_t run_app(const CliArgs &args) {
                      " bwd_ms=" + os_u64_str((bwd_ns / iters) / 1000000ULL) +
                      " opt_ms=" + os_u64_str((opt_ns / iters) / 1000000ULL) +
                      " err_flags=" + os_u64_str(ef) + "\n");
+        if (prof_req != 0U) {
+            ctx.profile_on = 1U;
+            ctx.p_pack_ns = 0ULL; ctx.p_gemm_ns = 0ULL; ctx.p_attn_mm_ns = 0ULL;
+            ctx.p_attn_sf_ns = 0ULL; ctx.p_norm_ns = 0ULL; ctx.p_loss_ns = 0ULL;
+            uint64_t pf0 = os_now_ns();
+            run_forward(&ctx, &mb, mb.W, 1U, &lo, &hi);
+            uint64_t pf1 = os_now_ns();
+            uint64_t f_pack = ctx.p_pack_ns, f_gemm = ctx.p_gemm_ns, f_amm = ctx.p_attn_mm_ns;
+            uint64_t f_asf = ctx.p_attn_sf_ns, f_norm = ctx.p_norm_ns, f_loss = ctx.p_loss_ns;
+            ctx.p_pack_ns = 0ULL; ctx.p_gemm_ns = 0ULL; ctx.p_attn_mm_ns = 0ULL;
+            ctx.p_attn_sf_ns = 0ULL; ctx.p_norm_ns = 0ULL; ctx.p_loss_ns = 0ULL;
+            uint64_t pb0 = os_now_ns();
+            run_backward(&ctx, &mb, 1U);
+            uint64_t pb1 = os_now_ns();
+            ctx.profile_on = 0U;
+            os_write_out("PROF_FWD total_ms=" + os_u64_str((pf1 - pf0) / 1000000ULL) +
+                         " pack_ms=" + os_u64_str(f_pack / 1000000ULL) +
+                         " gemm_ms=" + os_u64_str(f_gemm / 1000000ULL) +
+                         " attn_mm_ms=" + os_u64_str(f_amm / 1000000ULL) +
+                         " attn_sf_ms=" + os_u64_str(f_asf / 1000000ULL) +
+                         " norm_ms=" + os_u64_str(f_norm / 1000000ULL) +
+                         " loss_ms=" + os_u64_str(f_loss / 1000000ULL) + "\n");
+            os_write_out("PROF_BWD total_ms=" + os_u64_str((pb1 - pb0) / 1000000ULL) +
+                         " pack_ms=" + os_u64_str(ctx.p_pack_ns / 1000000ULL) +
+                         " gemm_ms=" + os_u64_str(ctx.p_gemm_ns / 1000000ULL) +
+                         " attn_mm_ms=" + os_u64_str(ctx.p_attn_mm_ns / 1000000ULL) +
+                         " attn_ds_ms=" + os_u64_str(ctx.p_attn_sf_ns / 1000000ULL) + "\n");
+        }
         return (ef == 0U) ? 0U : 1U;
     }
 

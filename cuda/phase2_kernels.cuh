@@ -332,6 +332,32 @@ __device__ __forceinline__ uint64_t u128_round_div64(u128_t num, uint64_t den, u
     return q;
 }
 
+/* Precompute exact unsigned reciprocal `floor(2^88 / zQ40)` once per softmax row (valid for 2^24 < zQ40 < 2^63). */
+__device__ __forceinline__ uint64_t precompute_q24_recip(uint64_t zQ40, uint32_t *err_flags) {
+    if (zQ40 <= (1ULL << UNISON_B) || zQ40 >= (1ULL << 63U)) return 0ULL;
+    u128_t num; num.hi = (1ULL << UNISON_B); num.lo = 0ULL;
+    uint64_t dummy = 0ULL;
+    return u128_divmod64(num, zQ40, &dummy, err_flags);
+}
+
+/* 100% bit-exact to `u128_round_div64(u128_shl(u128_from_u64(m), 24), zQ40)` using 1 `mulhi` + exact remainder check. */
+__device__ __forceinline__ uint64_t round_div_q24_with_recip(uint64_t m, uint64_t zQ40, uint64_t inv_z,
+                                                             uint32_t *err_flags) {
+    if (m == 0ULL || zQ40 == 0ULL) return 0ULL;
+    if (inv_z == 0ULL || m > zQ40) {
+        return u128_round_div64(u128_shl(u128_from_u64(m), UNISON_B), zQ40, err_flags);
+    }
+    uint64_t q = mulhi(m, inv_z);
+    u128_t num = u128_shl(u128_from_u64(m), UNISON_B);
+    u128_t rem128 = u128_sub(num, u128_mul64(q, zQ40));
+    while (rem128.hi != 0ULL || rem128.lo >= zQ40) {
+        q += 1ULL;
+        rem128 = u128_sub(rem128, u128_from_u64(zQ40));
+    }
+    if (rem128.lo >= (zQ40 - rem128.lo)) q += 1ULL;
+    return q;
+}
+
 /* Exact `roundDivPow2(shift, val128)` matching `UnisonV2.Core.DyadicCarrier.roundDivPow2`. */
 __device__ __forceinline__ uint64_t u128_round_div_pow2(u128_t val, uint32_t shift, uint32_t *err_flags) {
     if (shift == 0U) {
@@ -3556,13 +3582,18 @@ __global__ void prod_loss_and_logit_grad_tg(
 
     if (do_grad == 0U) return;
 
+    __shared__ uint64_t s_inv_z;
+    if (lid == 0U) s_inv_z = precompute_q24_recip(zQ40, err_flags);
+    __syncthreads();
+    uint64_t inv_z = s_inv_z;
+
     /* Exact global C^1 adjoint of sum-of-token surprisals (bit-identical to `unison_v2_lean logit-grad`) */
     for (uint32_t v = lid; v < V; v += 256U) {
         uint64_t q = 0ULL;
         uint64_t r = 0ULL;
         gap_from_ceil(M, logits[base + v], &q, &r, err_flags);
         uint64_t m = psi_f_q40(q, r, err_flags);
-        uint64_t p_mag = (zQ40 != 0ULL) ? u128_round_div64(u128_shl(u128_from_u64(m), UNISON_B), zQ40, err_flags) : 0ULL;
+        uint64_t p_mag = round_div_q24_with_recip(m, zQ40, inv_z, err_flags);
         uint64_t rho = rho_dyadic_mag(r, err_flags);
         if (v == target) {
             uint64_t diff = (p_mag < UNISON_UNIT) ? (UNISON_UNIT - p_mag) : 0ULL;
@@ -4379,11 +4410,15 @@ __global__ void prod_attn_softmax_pos16(
         __syncthreads();
     }
     uint64_t zQ40 = s_z[0];
+    __shared__ uint64_t s_inv_z;
+    if (lid == 0U) s_inv_z = precompute_q24_recip(zQ40, err_flags);
+    __syncthreads();
+    uint64_t inv_z = s_inv_z;
 
     for (uint32_t j = lid; j < T; j += 64U) {
         if (j >= d0 && j <= t) {
             uint64_t m = P_cache[pr_base + j];
-            uint64_t pj = (zQ40 != 0ULL) ? u128_round_div64(u128_shl(u128_from_u64(m), UNISON_B), zQ40, err_flags) : 0ULL;
+            uint64_t pj = round_div_q24_with_recip(m, zQ40, inv_z, err_flags);
             P_cache[pr_base + j] = pj;
             P_u16[pr_base + j] = (uint16_t)pos16_round_div_pow2_u64(pj, UNISON_B - POS16_PW);
         } else {
