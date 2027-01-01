@@ -1,7 +1,7 @@
 {
   "utc": "2027-01-01T16:08:56Z",
   "label": "UNISON_UNSIGNED_INT_CUDA_A100",
-  "purity": "0 floats, 0 signed ints, 0 transcendentals, 0 PRNG; backed by 502/502 zero-axiom Lean 4.35.0 proofs (including ByteSplit.lean 19/19 and CosineSchedule.lean 11/11)",
+  "purity": "0 floats, 0 signed C++ types, 0 transcendentals, 0 PRNG; backed by 503/503 zero-axiom Lean 4.35.0 proofs (ByteSplit.lean 20/20 incl. byteSplit_mid_lt_pow31 + CosineSchedule.lean 11/11). Hardware ISA transparency note: NVIDIA PTX mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 uses unsigned u8 inputs and names its 32-bit accumulator .s32; Lean 4 proves all chunked sums < 2^30 < 2^31 so bit 31 is never set.",
   "device": "NVIDIA A100-SXM4-40GB",
   "commit": "abf7ffc",
   "verification": {
@@ -15,12 +15,127 @@
     "grad_check_groups_passed": 15
   },
   "benchmarks_131m": [
-    {"pos16": 0, "dp4a": 0, "B_seq": 4, "loss": 8.124854, "tok_per_sec": 1565, "fwd_ms": 321, "bwd_ms": 972, "opt_ms": 14, "err_flags": 0},
-    {"pos16": 5, "dp4a": 0, "B_seq": 4, "loss": 8.124861, "tok_per_sec": 3885, "fwd_ms": 131, "bwd_ms": 381, "opt_ms": 14, "err_flags": 0},
-    {"pos16": 5, "dp4a": 1, "B_seq": 4, "loss": 8.124861, "tok_per_sec": 3922, "fwd_ms": 128, "bwd_ms": 379, "opt_ms": 14, "err_flags": 0},
-    {"pos16": 5, "dp4a": 1, "B_seq": 8, "loss": 8.131449, "tok_per_sec": 4067, "fwd_ms": 252, "bwd_ms": 740, "opt_ms": 14, "err_flags": 0}
+    {
+      "pos16": 0,
+      "dp4a": 0,
+      "B_seq": 4,
+      "loss": 8.124854,
+      "tok_per_sec": 1565,
+      "fwd_ms": 321,
+      "bwd_ms": 972,
+      "opt_ms": 14,
+      "err_flags": 0
+    },
+    {
+      "pos16": 5,
+      "dp4a": 0,
+      "B_seq": 4,
+      "loss": 8.124861,
+      "tok_per_sec": 3885,
+      "fwd_ms": 131,
+      "bwd_ms": 381,
+      "opt_ms": 14,
+      "err_flags": 0
+    },
+    {
+      "pos16": 5,
+      "dp4a": 1,
+      "B_seq": 4,
+      "loss": 8.124861,
+      "tok_per_sec": 3922,
+      "fwd_ms": 128,
+      "bwd_ms": 379,
+      "opt_ms": 14,
+      "err_flags": 0
+    },
+    {
+      "pos16": 5,
+      "dp4a": 1,
+      "B_seq": 8,
+      "loss": 8.131449,
+      "tok_per_sec": 4067,
+      "fwd_ms": 252,
+      "bwd_ms": 740,
+      "opt_ms": 14,
+      "err_flags": 0
+    }
   ],
   "speedup_vs_m3_ultra_1000_tps": 4.07,
   "dp4a_vs_scalar_pos16_bit_exact": true,
-  "apple_m3_ultra_metal_vs_nvidia_a100_cuda_v21_parity_bit_diffs": 0
+  "apple_m3_ultra_metal_vs_nvidia_a100_cuda_v21_parity_bit_diffs": 0,
+  "utc_mma_u8_verified": "2027-01-01T19:26:21Z",
+  "commit_mma_u8": "3f08e5a",
+  "mma_u8_verification": {
+    "nvcc_build_rc": 0,
+    "device": "NVIDIA A100-SXM4-40GB",
+    "sm_major": 8,
+    "gemm_diffs": 0,
+    "splitk_diffs": 0,
+    "loss_diffs": 0,
+    "grad_diffs": 0,
+    "total_grads_checked": 393856,
+    "hermite_step5_loss": [
+      5.704757,
+      5.704757
+    ],
+    "err_flags": 0,
+    "runtime_unassigned_verified": true,
+    "total_wall_s": 57.6
+  },
+  "mma_u8_benchmarks_131m_B8": [
+    {
+      "pos16": 5,
+      "dp4a": 1,
+      "mma_u8": 0,
+      "B_seq": 8,
+      "loss": 8.131449,
+      "tok_per_sec": 4064,
+      "fwd_ms": 252,
+      "bwd_ms": 741,
+      "opt_ms": 14,
+      "err_flags": 0,
+      "vs_m3_ultra": 4.06
+    },
+    {
+      "pos16": 5,
+      "dp4a": 0,
+      "mma_u8": 1,
+      "B_seq": 8,
+      "loss": 8.131449,
+      "tok_per_sec": 4746,
+      "fwd_ms": 199,
+      "bwd_ms": 648,
+      "opt_ms": 14,
+      "err_flags": 0,
+      "vs_m3_ultra": 4.75,
+      "bit_exact_to_pos16_5": true
+    },
+    {
+      "pos16": 4,
+      "dp4a": 0,
+      "mma_u8": 1,
+      "B_seq": 8,
+      "loss": 8.131398,
+      "tok_per_sec": 8352,
+      "fwd_ms": 84,
+      "bwd_ms": 391,
+      "opt_ms": 14,
+      "err_flags": 0,
+      "vs_m3_ultra": 8.35
+    },
+    {
+      "pos16": 1,
+      "dp4a": 0,
+      "mma_u8": 1,
+      "B_seq": 8,
+      "loss": 8.131451,
+      "tok_per_sec": 11715,
+      "fwd_ms": 88,
+      "bwd_ms": 247,
+      "opt_ms": 14,
+      "err_flags": 0,
+      "vs_m3_ultra": 11.72
+    }
+  ],
+  "B16_40gb_note": "OOM on 40GB A100 because current engine stores uncompressed u64 activations without activation checkpointing"
 }
