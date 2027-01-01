@@ -1,0 +1,26 @@
+{
+  "utc": "2027-01-01T16:08:56Z",
+  "label": "UNISON_UNSIGNED_INT_CUDA_A100",
+  "purity": "0 floats, 0 signed ints, 0 transcendentals, 0 PRNG; backed by 502/502 zero-axiom Lean 4.35.0 proofs (including ByteSplit.lean 19/19 and CosineSchedule.lean 11/11)",
+  "device": "NVIDIA A100-SXM4-40GB",
+  "commit": "abf7ffc",
+  "verification": {
+    "nvcc_build_rc": 0,
+    "v21_parity_rc": 0,
+    "v21_parity_ef": 0,
+    "doc_iso_rc": 0,
+    "doc_iso_logit_diffs": 0,
+    "grad_check_rc": 0,
+    "grad_check_ef": 0,
+    "grad_check_groups_passed": 15
+  },
+  "benchmarks_131m": [
+    {"pos16": 0, "dp4a": 0, "B_seq": 4, "loss": 8.124854, "tok_per_sec": 1565, "fwd_ms": 321, "bwd_ms": 972, "opt_ms": 14, "err_flags": 0},
+    {"pos16": 5, "dp4a": 0, "B_seq": 4, "loss": 8.124861, "tok_per_sec": 3885, "fwd_ms": 131, "bwd_ms": 381, "opt_ms": 14, "err_flags": 0},
+    {"pos16": 5, "dp4a": 1, "B_seq": 4, "loss": 8.124861, "tok_per_sec": 3922, "fwd_ms": 128, "bwd_ms": 379, "opt_ms": 14, "err_flags": 0},
+    {"pos16": 5, "dp4a": 1, "B_seq": 8, "loss": 8.131449, "tok_per_sec": 4067, "fwd_ms": 252, "bwd_ms": 740, "opt_ms": 14, "err_flags": 0}
+  ],
+  "speedup_vs_m3_ultra_1000_tps": 4.07,
+  "dp4a_vs_scalar_pos16_bit_exact": true,
+  "apple_m3_ultra_metal_vs_nvidia_a100_cuda_v21_parity_bit_diffs": 0
+}

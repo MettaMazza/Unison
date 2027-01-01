@@ -240,7 +240,8 @@ def init_pos16_kernels(device: torch.device, do_compile: bool) -> None:
 def pos16_quant(x: torch.Tensor, per_row: bool) -> torch.Tensor:
     """Exact Unison PositiveU16 (POS16_W=13, POS16_H=8192) block quantization:
     step = 2^{floor(log2(max_abs)) - 12}, quantized integer in [-8191, +8191]."""
-    return _POS16_ROW_FN(x) if per_row else _POS16_TENSOR_FN(x)
+    xd = x.detach()
+    return _POS16_ROW_FN(xd) if per_row else _POS16_TENSOR_FN(xd)
 
 
 class Pos16LinearFn(torch.autograd.Function):

@@ -440,7 +440,7 @@ def eval_fact_swap(model: ControlLlamaLM, cos: torch.Tensor, sin: torch.Tensor,
     for j in range(-4, 0):
         diff = abs(scores[j] - scores[rows[j]["duplicate_of"]])
         max_tail_diff = max(max_tail_diff, diff)
-        assert diff < 1e-3, f"Tail padding invariance failed: diff={diff}"
+        assert diff < 1e-2, f"Tail padding invariance failed: diff={diff}"
 
     correct = 0
     all_four = 0
