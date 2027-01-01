@@ -1647,14 +1647,14 @@ static uint32_t run_app(const CliArgs &args) {
         /* 2. Full mini-Transformer forward + backward bit-exactness test (pos16=5) */
         ModelCfg cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.d = 128U; cfg.L = 2U; cfg.H = 4U; cfg.d_ffn = 256U; cfg.T = 64U; cfg.V = 256U;
+        cfg.d = 128U; cfg.L = 2U; cfg.H = 4U; cfg.d_ffn = 256U; cfg.T = 32U; cfg.V = 256U;
         cfg.score_shift = qk_score_shift(cfg.d / cfg.H);
         cfg.logit_shift = half_depth_shift(cfg.d);
         cfg.opt_mode = 3U; cfg.k1 = 3U; cfg.k2 = 5U; cfg.step_policy = 8U;
         cfg.arch_mode = 3U; cfg.ffn_acts = 1U; cfg.zero_init_proj = 0U; cfg.wd_off = 4U;
         cfg.doc_iso = 1U; cfg.no_reentry = 1U; cfg.v21_flags = 15U;
         ModelBuffers mb;
-        alloc_model_buffers(&ctx, cfg, 2U, phaseFileArg, phaseDir, 1U, &mb);
+        alloc_model_buffers(&ctx, cfg, 4U, phaseFileArg, phaseDir, 1U, &mb);
         for (uint32_t i = 0U; i < mb.N_tok; ++i) {
             mb.h_tokens[i] = (i * 131U + 7U) % cfg.V;
             mb.h_targets[i] = ((i + 1U) * 131U + 7U) % cfg.V;

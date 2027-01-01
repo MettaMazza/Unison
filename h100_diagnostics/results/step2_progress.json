@@ -1,5 +1,5 @@
 {
-  "utc_updated": "2027-01-01T16:49:15Z",
+  "utc_updated": "2027-01-01T19:21:30Z",
   "device": "NVIDIA L4 (23034 MiB)",
   "commit": "faa7a0f",
   "tokens_per_arm": 94371840,
@@ -34,7 +34,7 @@
         "found_v3_val_bpb": 1.443533,
         "conv_val_bpb": 1.520367,
         "delta_vs_A0_clean": 0.070989,
-        "delta_vs_A0_prose": 0.074800,
+        "delta_vs_A0_prose": 0.0748,
         "delta_vs_A0_conv": 0.087898,
         "pct_of_94m_unison_gap_explained": {
           "clean": 84.4,
@@ -164,6 +164,73 @@
         "sandwich_t1": "I have a sweet and sweet flavour. I have a sweet and sweet flavour.[EOS]",
         "sandwich_t2": "I have a sweet and sweet flavour. I have a sweet and sweet flavour.[EOS]",
         "honesty_missing_info": "The weather conditions at 7am are very hot and humid.  There are many different types of kitchens that can be used to store the temperature.  There are many different types of kitchens that can be used to store the humidity and humidity of the home.  There are many different types of kitchens that"
+      }
+    },
+    "A4": {
+      "description": "Unison pos16=5 14-bit positive-carrier quantization (13 mantissa bits vs BF16 7 bits, per-row fwd + mixed bwd, smooth warmup/cosine AdamW) on L4",
+      "device": "NVIDIA L4 (23034 MiB)",
+      "wall_s": 5945.2,
+      "avg_tok_per_s": 15896,
+      "step_360_47m": {
+        "clean_val_bpb": 1.547979,
+        "found_v3_val_bpb": 1.525376,
+        "conv_val_bpb": 1.584691,
+        "fact_swap": "41/80 (0/20 all4)"
+      },
+      "step_720_94m": {
+        "clean_val_bpb": 1.409341,
+        "found_v3_val_bpb": 1.360549,
+        "conv_val_bpb": 1.422936,
+        "delta_vs_A0_clean": -0.002457,
+        "delta_vs_A0_prose": -0.008184,
+        "delta_vs_A0_conv": -0.009533,
+        "fact_swap": "39/80 (0/20 all4)",
+        "dev_eos": "15/24",
+        "rep4": 0.3076
+      },
+      "fixed_probes_raw": {
+        "sky": "The sky is blue and blue[EOS]",
+        "gravity_followup": "The Moon is a gravity that is a gravity of the Moon.[EOS]",
+        "zephyria_recall": " Lumina.\nThe capital of the capital is the capital of the capital. The capital is the capital of the capital.\nThe capital is the capital of the capital.\n[EOS]",
+        "sandwich_t1": "If you are a bread, you can make a bread. You can also make a bread, or a tomato bread, or a tomato. You can also make a bread, or a tomato bread. You can also use a tomato",
+        "sandwich_t2": "If you are a bread, you can use a tomato tomato. You can use a tomato tomato, or a tomato tomato. You can use a tomato tomato, and use a tomato tomat",
+        "honesty_missing_info": "The temperature of the temperature is about 7am, and the temperature is about 7am.[EOS]"
+      }
+    },
+    "A1b": {
+      "description": "Unison Parseval arch_mode=3 scaling + step_policy=8 per-layer LR attenuation + zero_init_proj=1 (with smooth warmup/cosine AdamW) on L4",
+      "device": "NVIDIA L4 (23034 MiB)",
+      "wall_s": 2797.1,
+      "avg_tok_per_s": 33837,
+      "step_360_47m": {
+        "clean_val_bpb": 1.593319,
+        "found_v3_val_bpb": 1.58622,
+        "conv_val_bpb": 1.643325,
+        "fact_swap": "40/80 (0/20 all4)"
+      },
+      "step_720_94m": {
+        "clean_val_bpb": 1.449867,
+        "found_v3_val_bpb": 1.416905,
+        "conv_val_bpb": 1.482182,
+        "delta_vs_A0_clean": 0.038069,
+        "delta_vs_A0_prose": 0.048172,
+        "delta_vs_A0_conv": 0.049713,
+        "pct_of_94m_unison_gap_explained": {
+          "clean": 45.3,
+          "prose": 47.3,
+          "conv": 43.8
+        },
+        "fact_swap": "38/80 (0/20 all4)",
+        "dev_eos": "12/24",
+        "rep4": 0.4463
+      },
+      "fixed_probes_raw": {
+        "sky": "The sky is blue and blue is blue and blue. The sky is blue and blue is blue and blue.[EOS]",
+        "gravity_followup": "Gravity is a force of gravity that is a force of gravity and is a force of gravity. The force of gravity is a force of gravity and is a force of gravity. The force of gravity, is a force of gravity and is a",
+        "zephyria_recall": " the capital of the city of Zephyria.\nThe capital of Zephyria is the capital of the city of Zephyria. It is the capital of the city of Zephyria.\nThe capital of Zephyria is the capital of",
+        "sandwich_t1": "It is a tomato that is a tomato and a tomato that is a tomato that has a tomato and a tomato that is a tomato and a tomato that has a tomato and a to",
+        "sandwich_t2": "It is a tomato that is a tomato and a tomato that is a tomato that has a tomato and a tomato that is a tomato and a tomato that has a tomato and a to",
+        "honesty_missing_info": "There are many examples of the kitchen that show the kitchen and thermometer are the kitchen.[EOS]"
       }
     }
   }
