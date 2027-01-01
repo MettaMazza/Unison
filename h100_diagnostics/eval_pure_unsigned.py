@@ -41,7 +41,15 @@ def eval_matched_bpb(
     count: int,
     target_bytes: int,
     b_seq: int = 8,
+    T_ctx: int = 512,
 ) -> dict:
+    n_tok_u32 = val_u32.stat().st_size // 4
+    n_seqs = max(1, (n_tok_u32 - 1) // T_ctx)
+    b_seq_eff = 1
+    for cand in range(min(b_seq, n_seqs), 0, -1):
+        if n_seqs % cand == 0:
+            b_seq_eff = cand
+            break
     cmd = [
         bin_path,
         "--eval-only",
@@ -52,7 +60,7 @@ def eval_matched_bpb(
         "--val-data",
         str(val_u32),
         "--B-seq",
-        str(b_seq),
+        str(b_seq_eff),
         "--eval-batches",
         "0",
         "--skip",
@@ -320,7 +328,7 @@ def main() -> None:
         clean_count = 65536
         clean_bytes = sum(1 for s in tok.decode_to_symbols(clean_ids[1:65537]) if s < 256)
 
-    ev_clean = eval_matched_bpb(args.bin, args.phase_dir, args.ckpt, clean_u32, clean_skip, clean_count, clean_bytes, args.b_seq)
+    ev_clean = eval_matched_bpb(args.bin, args.phase_dir, args.ckpt, clean_u32, clean_skip, clean_count, clean_bytes, args.b_seq, T_ctx)
     ev_prose = eval_matched_bpb(
         args.bin,
         args.phase_dir,
@@ -330,6 +338,7 @@ def main() -> None:
         matched["sets"]["found_v3_val"]["count"],
         matched["sets"]["found_v3_val"]["target_bytes"],
         args.b_seq,
+        T_ctx,
     )
     ev_conv = eval_matched_bpb(
         args.bin,
@@ -340,6 +349,7 @@ def main() -> None:
         matched["sets"]["conv_val"]["count"],
         matched["sets"]["conv_val"]["target_bytes"],
         args.b_seq,
+        T_ctx,
     )
     ev_fs = eval_fact_swap_unsigned(args.bin, args.phase_dir, args.ckpt, tok, args.eval_dir / "development_paired.psv", T_ctx, args.b_seq)
     ev_gen = eval_generation_unsigned(args.bin, args.phase_dir, args.ckpt, tok, args.eval_dir / "development_free.psv", 64)

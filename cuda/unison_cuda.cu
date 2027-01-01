@@ -2295,7 +2295,7 @@ static uint32_t run_app(const CliArgs &args) {
         size_t val_len = valRaw.size() / sizeof(uint32_t);
         size_t max_seqs = (val_len > (size_t)cfg.T) ? ((val_len - 1U) / (size_t)cfg.T) : 1U;
         if (B_seq > max_seqs) B_seq = (uint32_t)max_seqs;
-        uint32_t max_batches = (uint32_t)(max_seqs / (size_t)B_seq);
+        uint32_t max_batches = (uint32_t)((max_seqs + (size_t)B_seq - 1U) / (size_t)B_seq);
         if (max_batches == 0U) max_batches = 1U;
         if (eval_b == 0U || eval_b > max_batches) eval_b = max_batches;
 
