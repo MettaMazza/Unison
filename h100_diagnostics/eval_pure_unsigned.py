@@ -292,24 +292,40 @@ def main() -> None:
     ap.add_argument("--bin", required=True, help="Path to unison_cuda binary")
     ap.add_argument("--phase-dir", required=True, help="Path to Lean phase_tables dir")
     ap.add_argument("--ckpt", required=True, help="Path to .u2ckpt file")
-    ap.add_argument("--eval-dir", type=Path, required=True, help="Path to eval_assets dir")
+    ap.add_argument("--eval-dir", type=Path, required=True, help="Path to eval_assets dir (psv + v2729 files)")
+    ap.add_argument("--v16k-dir", type=Path, default=None, help="Optional eval_assets_v16k dir for V=16,384 T=1024 models")
     ap.add_argument("--label", default="UNISON_UNSIGNED_INT")
     ap.add_argument("--b-seq", type=int, default=8)
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
-    tok = MDLTokenizer.load(args.eval_dir / "mdl.json")
-    matched = json.loads((args.eval_dir / "matched_targets_v2729.json").read_text(encoding="utf-8"))
-    clean_u32 = args.eval_dir / "validation.u32"
-    clean_ids = list(struct.unpack(f"<{len(clean_u32.read_bytes()) // 4}I", clean_u32.read_bytes()))
-    clean_bytes = sum(1 for s in tok.decode_to_symbols(clean_ids[1:65537]) if s < 256)
+    if args.v16k_dir is not None:
+        tok = MDLTokenizer.load(args.v16k_dir / "mdl_v16384.json")
+        matched = json.loads((args.v16k_dir / "matched_targets_v16384.json").read_text(encoding="utf-8"))
+        eval_base = args.v16k_dir
+        T_ctx = int(matched.get("T", 1024))
+        clean_info = matched["sets"]["clean_val"]
+        clean_u32 = eval_base / clean_info["u32_path"]
+        clean_skip = int(clean_info["skip"])
+        clean_count = int(clean_info["count"])
+        clean_bytes = int(clean_info["target_bytes"])
+    else:
+        tok = MDLTokenizer.load(args.eval_dir / "mdl.json")
+        matched = json.loads((args.eval_dir / "matched_targets_v2729.json").read_text(encoding="utf-8"))
+        eval_base = args.eval_dir
+        T_ctx = 512
+        clean_u32 = args.eval_dir / "validation.u32"
+        clean_ids = list(struct.unpack(f"<{len(clean_u32.read_bytes()) // 4}I", clean_u32.read_bytes()))
+        clean_skip = 0
+        clean_count = 65536
+        clean_bytes = sum(1 for s in tok.decode_to_symbols(clean_ids[1:65537]) if s < 256)
 
-    ev_clean = eval_matched_bpb(args.bin, args.phase_dir, args.ckpt, clean_u32, 0, 65536, clean_bytes, args.b_seq)
+    ev_clean = eval_matched_bpb(args.bin, args.phase_dir, args.ckpt, clean_u32, clean_skip, clean_count, clean_bytes, args.b_seq)
     ev_prose = eval_matched_bpb(
         args.bin,
         args.phase_dir,
         args.ckpt,
-        args.eval_dir / matched["sets"]["found_v3_val"]["u32_path"],
+        eval_base / matched["sets"]["found_v3_val"]["u32_path"],
         matched["sets"]["found_v3_val"]["skip"],
         matched["sets"]["found_v3_val"]["count"],
         matched["sets"]["found_v3_val"]["target_bytes"],
@@ -319,13 +335,13 @@ def main() -> None:
         args.bin,
         args.phase_dir,
         args.ckpt,
-        args.eval_dir / matched["sets"]["conv_val"]["u32_path"],
+        eval_base / matched["sets"]["conv_val"]["u32_path"],
         matched["sets"]["conv_val"]["skip"],
         matched["sets"]["conv_val"]["count"],
         matched["sets"]["conv_val"]["target_bytes"],
         args.b_seq,
     )
-    ev_fs = eval_fact_swap_unsigned(args.bin, args.phase_dir, args.ckpt, tok, args.eval_dir / "development_paired.psv", 512, args.b_seq)
+    ev_fs = eval_fact_swap_unsigned(args.bin, args.phase_dir, args.ckpt, tok, args.eval_dir / "development_paired.psv", T_ctx, args.b_seq)
     ev_gen = eval_generation_unsigned(args.bin, args.phase_dir, args.ckpt, tok, args.eval_dir / "development_free.psv", 64)
 
     res = {

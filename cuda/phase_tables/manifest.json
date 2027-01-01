@@ -16,5 +16,14 @@
     "words": 1024,
     "bytes": 8192,
     "sha256": "ab7a1323dc4e42fd1e16e445a7165006bcaf2de3fc6cd671944e6dca25072486"
+  },
+  "phase_T1024_dh64.u64": {
+    "T": 1024,
+    "dh": 64,
+    "m": 10,
+    "P": 32,
+    "words": 65536,
+    "bytes": 524288,
+    "sha256": "a6aa2a14521a6e082342e284118b0f4b57dbc8e7a76c0afce7d0f6e52b8728d7"
   }
 }
