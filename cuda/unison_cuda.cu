@@ -178,12 +178,15 @@ typedef struct {
     size_t pos_part_cap;
     uint32_t use_pos16;
     uint32_t use_dp4a;
+    uint32_t use_mma_u8;
+    uint32_t sm_major;
     uint32_t *err_buf;
 } CudaCtx;
 
 static void init_cuda_ctx(CudaCtx *ctx) {
     os_cuda_check(cudaSetDevice(0), "cudaSetDevice");
     ctx->dev_name = os_cuda_device_name();
+    ctx->sm_major = os_cuda_sm_major();
     ctx->pos_A = nullptr; ctx->pos_B = nullptr;
     ctx->pos_sumA = nullptr; ctx->pos_sumB = nullptr;
     ctx->pos_metaA = nullptr; ctx->pos_metaB = nullptr;
@@ -196,6 +199,7 @@ static void init_cuda_ctx(CudaCtx *ctx) {
     ctx->pos_part_cap = 0U;
     ctx->use_pos16 = 0U;
     ctx->use_dp4a = 0U;
+    ctx->use_mma_u8 = 0U;
     ctx->err_buf = dev_alloc_u32(1U);
 }
 
@@ -758,7 +762,10 @@ static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32
         else if (tiles <= 1024U && K_pad >= 256U) S = 4U;
     }
     if (S > 1U) {
-        if (ctx->use_dp4a != 0U) {
+        if (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U) {
+            prod_gemm_nt_pos16_splitk_mma_u8<<<dim3(gx, gy, S), dim3(256U, 1U, 1U)>>>(
+                (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B, ctx->pos_part, make_cfg6(M, N, K_pad, S));
+        } else if (ctx->use_dp4a != 0U) {
             prod_gemm_nt_pos16_splitk_dp4a<<<dim3(gx, gy, S), dim3(16U, 16U, 1U)>>>(
                 (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B, ctx->pos_part, make_cfg6(M, N, K_pad, S));
         } else {
@@ -771,7 +778,12 @@ static void launch_pos16_matmul_nt(CudaCtx *ctx, uint64_t *C, uint32_t M, uint32
             ctx->pos_part, ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
             C, make_cfg6(M, N, K_pad, S, extra_sh, accum), ctx->err_buf);
     } else {
-        if (ctx->use_dp4a != 0U) {
+        if (ctx->use_mma_u8 != 0U && ctx->sm_major >= 8U) {
+            prod_gemm_nt_pos16_mma_u8<<<dim3(gx, gy, 1U), dim3(256U, 1U, 1U)>>>(
+                (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B,
+                ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
+                C, make_cfg6(M, N, K_pad, extra_sh, accum), ctx->err_buf);
+        } else if (ctx->use_dp4a != 0U) {
             prod_gemm_nt_pos16_dp4a<<<dim3(gx, gy, 1U), dim3(16U, 16U, 1U)>>>(
                 (const u16x4_t *)ctx->pos_A, (const u16x4_t *)ctx->pos_B,
                 ctx->pos_sumA, ctx->pos_sumB, ctx->pos_metaA, ctx->pos_metaB,
@@ -1574,8 +1586,119 @@ static uint32_t run_app(const CliArgs &args) {
 
     CudaCtx ctx;
     init_cuda_ctx(&ctx);
-    ctx.use_pos16 = os_parse_u32(os_get_arg(args, "--pos16", "0"));
-    ctx.use_dp4a  = os_parse_u32(os_get_arg(args, "--dp4a", "0"));
+    ctx.use_pos16  = os_parse_u32(os_get_arg(args, "--pos16", "0"));
+    ctx.use_dp4a   = os_parse_u32(os_get_arg(args, "--dp4a", "0"));
+    ctx.use_mma_u8 = os_parse_u32(os_get_arg(args, "--mma-u8", "0"));
+
+    if (os_has_flag(args, "--check-mma-parity")) {
+        if (ctx.sm_major < 8U) {
+            os_write_err("ERR: --check-mma-parity requires sm_80+ (detected sm_major=" + os_u64_str(ctx.sm_major) + ")\n");
+            return 1U;
+        }
+        /* 1. Direct non-multiple-of-64 GEMM test (S=1 and Split-K S=4) */
+        const uint32_t M = 137U, N = 263U, K = 1024U, K_pad = 1024U;
+        uint64_t *dA = dev_alloc_u64((size_t)M * K);
+        uint64_t *dB = dev_alloc_u64((size_t)N * K);
+        uint64_t *dC_ref = dev_alloc_u64((size_t)M * N);
+        uint64_t *dC_mma = dev_alloc_u64((size_t)M * N);
+        uint64_t *dC_sk  = dev_alloc_u64((size_t)M * N);
+        std::vector<uint64_t> hA((size_t)M * K, 0ULL), hB((size_t)N * K, 0ULL);
+        for (size_t i = 0U; i < hA.size(); ++i) {
+            uint64_t m = (((uint64_t)i * 2654435761ULL) ^ ((uint64_t)i >> 5U)) & 0x3FFFFFFULL;
+            hA[i] = ((i & 3U) == 1U && m != 0ULL) ? (U2_SIGN64 | m) : m;
+        }
+        for (size_t i = 0U; i < hB.size(); ++i) {
+            uint64_t m = (((uint64_t)i * 2246822519ULL + 17ULL) ^ ((uint64_t)i >> 3U)) & 0x3FFFFFFULL;
+            hB[i] = ((i % 5U) == 2U && m != 0ULL) ? (U2_SIGN64 | m) : m;
+        }
+        os_cuda_check(cudaMemcpy(dA, hA.data(), hA.size() * sizeof(uint64_t), cudaMemcpyHostToDevice), "mma dA");
+        os_cuda_check(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(uint64_t), cudaMemcpyHostToDevice), "mma dB");
+
+        ctx.use_pos16 = 5U;
+        ctx.pos_A     = dev_alloc_u16((size_t)M * K_pad);
+        ctx.pos_B     = dev_alloc_u16((size_t)N * K_pad);
+        ctx.pos_sumA  = dev_alloc_u32(M);
+        ctx.pos_sumB  = dev_alloc_u32(N);
+        ctx.pos_metaA = dev_alloc_u32(M + 4U);
+        ctx.pos_metaB = dev_alloc_u32(N + 4U);
+        ctx.pos_part_cap = 8U * (size_t)M * (size_t)N;
+        ctx.pos_part  = dev_alloc_u64(ctx.pos_part_cap);
+
+        launch_pos16_pack_rows(&ctx, dA, M, K, K_pad, ctx.pos_A, ctx.pos_sumA, ctx.pos_metaA);
+        launch_pos16_pack_rows(&ctx, dB, N, K, K_pad, ctx.pos_B, ctx.pos_sumB, ctx.pos_metaB);
+
+        ctx.use_dp4a = 0U; ctx.use_mma_u8 = 0U;
+        launch_pos16_matmul_nt(&ctx, dC_ref, M, N, K_pad, 5U, 6U, 0U);
+        ctx.use_dp4a = 0U; ctx.use_mma_u8 = 1U;
+        launch_pos16_matmul_nt(&ctx, dC_mma, M, N, K_pad, 5U, 6U, 0U);
+        launch_pos16_matmul_nt(&ctx, dC_sk,  M, N, K_pad, 5U, 6U, 1U);
+        sync_and_check("check_mma_gemm");
+
+        std::vector<uint64_t> hRef((size_t)M * N), hMma((size_t)M * N), hSk((size_t)M * N);
+        os_cuda_check(cudaMemcpy(hRef.data(), dC_ref, hRef.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma hRef");
+        os_cuda_check(cudaMemcpy(hMma.data(), dC_mma, hMma.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma hMma");
+        os_cuda_check(cudaMemcpy(hSk.data(),  dC_sk,  hSk.size()  * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma hSk");
+        uint64_t gemm_diffs = 0ULL, splitk_diffs = 0ULL;
+        for (size_t i = 0U; i < hRef.size(); ++i) {
+            if (hRef[i] != hMma[i]) gemm_diffs += 1ULL;
+            if (hRef[i] != hSk[i])  splitk_diffs += 1ULL;
+        }
+
+        /* 2. Full mini-Transformer forward + backward bit-exactness test (pos16=5) */
+        ModelCfg cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.d = 128U; cfg.L = 2U; cfg.H = 4U; cfg.d_ffn = 256U; cfg.T = 64U; cfg.V = 256U;
+        cfg.score_shift = qk_score_shift(cfg.d / cfg.H);
+        cfg.logit_shift = half_depth_shift(cfg.d);
+        cfg.opt_mode = 3U; cfg.k1 = 3U; cfg.k2 = 5U; cfg.step_policy = 8U;
+        cfg.arch_mode = 3U; cfg.ffn_acts = 1U; cfg.zero_init_proj = 0U; cfg.wd_off = 4U;
+        cfg.doc_iso = 1U; cfg.no_reentry = 1U; cfg.v21_flags = 15U;
+        ModelBuffers mb;
+        alloc_model_buffers(&ctx, cfg, 2U, phaseFileArg, phaseDir, 1U, &mb);
+        for (uint32_t i = 0U; i < mb.N_tok; ++i) {
+            mb.h_tokens[i] = (i * 131U + 7U) % cfg.V;
+            mb.h_targets[i] = ((i + 1U) * 131U + 7U) % cfg.V;
+        }
+        uint64_t lo0 = 0ULL, hi0 = 0ULL, lo1 = 0ULL, hi1 = 0ULL;
+        ctx.use_dp4a = 0U; ctx.use_mma_u8 = 0U;
+        run_forward(&ctx, &mb, mb.W, 1U, &lo0, &hi0);
+        run_backward(&ctx, &mb, 1U);
+        std::vector<uint64_t> gRef(mb.pl.total_params);
+        os_cuda_check(cudaMemcpy(gRef.data(), mb.G, gRef.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gRef");
+
+        ctx.use_dp4a = 0U; ctx.use_mma_u8 = 1U;
+        run_forward(&ctx, &mb, mb.W, 1U, &lo1, &hi1);
+        run_backward(&ctx, &mb, 1U);
+        std::vector<uint64_t> gMma(mb.pl.total_params);
+        os_cuda_check(cudaMemcpy(gMma.data(), mb.G, gMma.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gMma");
+        uint64_t grad_diffs = 0ULL;
+        for (size_t i = 0U; i < gRef.size(); ++i) {
+            if (gRef[i] != gMma[i]) grad_diffs += 1ULL;
+        }
+        uint64_t loss_diffs = ((lo0 != lo1) ? 1ULL : 0ULL) + ((hi0 != hi1) ? 1ULL : 0ULL);
+
+        /* 3. Pure-SFT Hermite smooth cosine schedule smoke check (5 steps, ef=0) */
+        for (uint32_t s = 1U; s <= 5U; ++s) {
+            run_forward(&ctx, &mb, mb.W, 1U, &lo1, &hi1);
+            run_backward(&ctx, &mb, 1U);
+            launch_opt_dir(&ctx, &mb, s, 0U);
+            uint32_t eta_q24 = dyadic_hermite_schedule_q24(1007U, 10066U, 2U, 5U, s);
+            apply_hermite_step_q24(&ctx, &mb, mb.W, eta_q24);
+        }
+        sync_and_check("check_hermite_smoke");
+
+        uint32_t ef = read_err_flags(&ctx);
+        os_write_out("MMA_PARITY_DONE device=" + ctx.dev_name +
+                     " sm_major=" + os_u64_str(ctx.sm_major) +
+                     " gemm_diffs=" + os_u64_str(gemm_diffs) +
+                     " splitk_diffs=" + os_u64_str(splitk_diffs) +
+                     " loss_diffs=" + os_u64_str(loss_diffs) +
+                     " grad_diffs=" + os_u64_str(grad_diffs) +
+                     " total_grads=" + os_u64_str(gRef.size()) +
+                     " hermite_step5_loss=[" + os_q40_decimal6(lo1) + "," + os_q40_decimal6(hi1) + "]" +
+                     " ef=" + os_u64_str(ef) + "\n");
+        return (ef == 0U && gemm_diffs == 0ULL && splitk_diffs == 0ULL && loss_diffs == 0ULL && grad_diffs == 0ULL) ? 0U : 1U;
+    }
 
     if (os_has_flag(args, "--check-v21-parity")) {
         const uint32_t R = 4U, D = 16U;
@@ -1891,6 +2014,7 @@ static uint32_t run_app(const CliArgs &args) {
                      " d_ffn=" + os_u64_str(cfg.d_ffn) + " T=" + os_u64_str(cfg.T) + " V=" + os_u64_str(cfg.V) +
                      " params=" + os_u64_str(mb.pl.total_params) + " B_seq=" + os_u64_str(B_seq) +
                      " pos16=" + os_u64_str(ctx.use_pos16) + " dp4a=" + os_u64_str(ctx.use_dp4a) +
+                     " mma_u8=" + os_u64_str(ctx.use_mma_u8) +
                      " loss=[" + os_q40_decimal6(lo) + "," + os_q40_decimal6(hi) + "]" +
                      " tok_per_sec=" + os_u64_str(tok_per_sec) +
                      " fwd_ms=" + os_u64_str((fwd_ns / iters) / 1000000ULL) +
@@ -2234,7 +2358,7 @@ static uint32_t run_app(const CliArgs &args) {
                      " k2=" + os_u64_str(cfg.k2) + " wd_off=" + os_u64_str(cfg.wd_off) +
                      " doc_iso=" + os_u64_str(cfg.doc_iso) + " no_reentry=" + os_u64_str(cfg.no_reentry) +
                      " v21=" + os_u64_str(cfg.v21_flags) + " pos16=" + os_u64_str(ctx.use_pos16) +
-                     " dp4a=" + os_u64_str(ctx.use_dp4a) + " sel_pos16=" + os_u64_str(sel_pos16) +
+                     " dp4a=" + os_u64_str(ctx.use_dp4a) + " mma_u8=" + os_u64_str(ctx.use_mma_u8) + " sel_pos16=" + os_u64_str(sel_pos16) +
                      " B_seq=" + os_u64_str(B_seq) + " dir_accum=" + os_u64_str(dir_accum) +
                      " sel_accum=" + os_u64_str(sel_accum) + " disjoint=" + os_u64_str(disjoint) +
                      " win_steps=" + os_u64_str(win_steps) + " steps=" + os_u64_str(steps) +

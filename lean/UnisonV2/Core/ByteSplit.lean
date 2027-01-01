@@ -298,4 +298,45 @@ theorem dotNat_u8_lt_pow31 (xs ys : List Nat)
   have h3 : 32768 * 65025 < 2 ^ 31 := by decide
   exact Nat.lt_of_le_of_lt (Nat.le_trans h1 h2) h3
 
+private theorem dotNat_map_u8_le (f g : Nat → Nat) :
+    ∀ (xs ys : List Nat),
+      (∀ x ∈ xs, f x < 256) → (∀ y ∈ ys, g y < 256) →
+      dotNat (xs.map f) (ys.map g) ≤ xs.length * 65025
+  | [], _, _, _ => Nat.zero_le _
+  | _ :: _, [], _, _ => Nat.zero_le _
+  | x :: xs, y :: ys, hxs, hys => by
+    dsimp only [List.map, dotNat, List.length]
+    rw [Nat.succ_mul, Nat.add_comm (xs.length * 65025) 65025]
+    have hx : f x < 256 := hxs x (List.Mem.head _)
+    have hy : g y < 256 := hys y (List.Mem.head _)
+    have hHead : f x * g y ≤ 65025 := u8_mul_le (f x) (g y) hx hy
+    have hTail : dotNat (xs.map f) (ys.map g) ≤ xs.length * 65025 :=
+      dotNat_map_u8_le f g xs ys
+        (fun a ha => hxs a (List.Mem.tail _ ha))
+        (fun b hb => hys b (List.Mem.tail _ hb))
+    exact Nat.add_le_add hHead hTail
+
+/-- Exact 31-bit non-negative bound for the fused cross-term accumulator `mid = hl + lh`
+    in `mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32` over every chunk `K ≤ 8,192`
+    and every `uint16_t` input `< 65536`: `hl + lh ≤ 1,065,369,600 < 2^30 < 2^31`,
+    guaranteeing bit 31 is NEVER set on `hh`, `mid`, or `ll`! -/
+theorem byteSplit_mid_lt_pow31 (xs ys : List Nat)
+    (hLen : xs.length ≤ 8192)
+    (hxs : ∀ x ∈ xs, x < 65536) (hys : ∀ y ∈ ys, y < 65536) :
+    dotNat (xs.map byteHi) (ys.map byteLo) + dotNat (xs.map byteLo) (ys.map byteHi) < 2 ^ 31 := by
+  have hHL : dotNat (xs.map byteHi) (ys.map byteLo) ≤ xs.length * 65025 :=
+    dotNat_map_u8_le byteHi byteLo xs ys
+      (fun a ha => byteHi_lt_of_lt_u16 a (hxs a ha))
+      (fun b _ => byteLo_lt b)
+  have hLH : dotNat (xs.map byteLo) (ys.map byteHi) ≤ xs.length * 65025 :=
+    dotNat_map_u8_le byteLo byteHi xs ys
+      (fun a _ => byteLo_lt a)
+      (fun b hb => byteHi_lt_of_lt_u16 b (hys b hb))
+  have hK : xs.length * 65025 ≤ 8192 * 65025 := Nat.mul_le_mul_right 65025 hLen
+  have hSum : dotNat (xs.map byteHi) (ys.map byteLo) + dotNat (xs.map byteLo) (ys.map byteHi) ≤
+      8192 * 65025 + 8192 * 65025 :=
+    Nat.add_le_add (Nat.le_trans hHL hK) (Nat.le_trans hLH hK)
+  have hBound : 8192 * 65025 + 8192 * 65025 < 2 ^ 31 := by decide
+  exact Nat.lt_of_le_of_lt hSum hBound
+
 end UnisonV2.Core.ByteSplit

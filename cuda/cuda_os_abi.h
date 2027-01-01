@@ -165,6 +165,12 @@ static inline std::string os_cuda_device_name(void) { /* OS_ABI_ENTRY */
     return std::string(prop.name); /* OS_ABI_ENTRY */
 }
 
+static inline uint32_t os_cuda_sm_major(void) { /* OS_ABI_ENTRY */
+    cudaDeviceProp prop; /* OS_ABI_ENTRY */
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 0U; /* OS_ABI_ENTRY */
+    return (prop.major > 0) ? (uint32_t)prop.major : 0U; /* OS_ABI_ENTRY */
+}
+
 static inline void os_cuda_check(cudaError_t err, const std::string &where) { /* OS_ABI_ENTRY */
     if (err != cudaSuccess) { /* OS_ABI_ENTRY */
         os_write_err("CUDA_ERR at " + where + ": " + std::string(cudaGetErrorString(err)) + "\n"); /* OS_ABI_ENTRY */

@@ -1,5 +1,5 @@
 {
-  "utc_updated": "2027-01-01T15:54:30Z",
+  "utc_updated": "2027-01-01T16:49:15Z",
   "device": "NVIDIA L4 (23034 MiB)",
   "commit": "faa7a0f",
   "tokens_per_arm": 94371840,
@@ -122,6 +122,48 @@
         "sandwich_t1": "I have been bread for over a year. I have been bread for over a year.  I have been bread for over a year.  They have been bread for over a year.  I have been bread for over a year.  These are the bre",
         "sandwich_t2": "I have been bread for over a year.  I have been bread for over a year. \n\nI have been bread for over a year.  I have been bread for over a year. \nI have been bread for over a year.  I have been bre",
         "honesty_missing_info": "It was a very high quality product that I could not have seen in the past year. I would have seen the kitchen in the past year. I would have seen the kitcup in the past year. I would have seen the kitchen in the past year. I"
+      }
+    },
+    "A5_V16K_T1024": {
+      "description": "Clean-room V=16,384 pure-integer MDL vocab (4.228 B/tok, +45% compression) + T=1024 context (2.84x raw text per window, 159.4M params, smooth cosine AdamW) on A100",
+      "device": "NVIDIA A100-SXM4-40GB",
+      "wall_s": 864.8,
+      "avg_tok_per_s": 109755,
+      "step_360_47m": {
+        "clean_val_bpb": 1.593393,
+        "found_v3_val_bpb": 1.619305,
+        "conv_val_bpb": 1.62456,
+        "fact_swap": "38/80 (0/20 all4)"
+      },
+      "step_508_matched_bytes_281mB": {
+        "tokens_seen": 66584576,
+        "clean_val_bpb": 1.469204,
+        "found_v3_val_bpb": 1.464954,
+        "conv_val_bpb": 1.491976,
+        "delta_vs_A0_clean": 0.057406,
+        "delta_vs_A0_prose": 0.096221,
+        "delta_vs_A0_conv": 0.059507,
+        "fact_swap": "41/80 (0/20 all4)"
+      },
+      "step_720_matched_tokens_94m": {
+        "tokens_seen": 94371840,
+        "clean_val_bpb": 1.385081,
+        "found_v3_val_bpb": 1.364238,
+        "conv_val_bpb": 1.396307,
+        "delta_vs_A0_clean": -0.026717,
+        "delta_vs_A0_prose": -0.004495,
+        "delta_vs_A0_conv": -0.036162,
+        "fact_swap": "40/80 (0/20 all4)",
+        "dev_eos": "13/24",
+        "rep4": 0.3361
+      },
+      "fixed_probes_raw": {
+        "sky": "The sunset is a dark green light that is darker than the sunset[EOS]",
+        "gravity_followup": "The Moon is the force that is the Earth[EOS]",
+        "zephyria_recall": " the capital of the country.\nThe capital of the province is the capital of the province.\nThe capital of the province is the capital of the province of Zephyria and the capital of the province.\nThe capital of the province is Zephyria and the capital of the province of Zephy",
+        "sandwich_t1": "I have a sweet and sweet flavour. I have a sweet and sweet flavour.[EOS]",
+        "sandwich_t2": "I have a sweet and sweet flavour. I have a sweet and sweet flavour.[EOS]",
+        "honesty_missing_info": "The weather conditions at 7am are very hot and humid.  There are many different types of kitchens that can be used to store the temperature.  There are many different types of kitchens that can be used to store the humidity and humidity of the home.  There are many different types of kitchens that"
       }
     }
   }
