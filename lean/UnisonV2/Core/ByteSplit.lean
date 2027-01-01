@@ -60,6 +60,34 @@ theorem byteHi_lt_64_of_pos16 (x : Nat) (hx : x < 16384) : byteHi x < 64 := by
     have hGeAll : 16384 ≤ x := Nat.le_trans hMul hRec
     exact False.elim (Nat.not_lt_of_ge hGeAll hx)
 
+private theorem nat_add_assoc (a b : Nat) : ∀ c : Nat, (a + b) + c = a + (b + c)
+  | 0 => rfl
+  | c + 1 => congrArg Nat.succ (nat_add_assoc a b c)
+
+private theorem nat_mul_add (k a : Nat) : ∀ b : Nat, k * (a + b) = k * a + k * b
+  | 0 => rfl
+  | b + 1 =>
+    calc
+      k * (a + (b + 1)) = k * (a + b) + k := rfl
+      _                 = (k * a + k * b) + k := congrArg (· + k) (nat_mul_add k a b)
+      _                 = k * a + (k * b + k) := nat_add_assoc _ _ _
+      _                 = k * a + k * (b + 1) := rfl
+
+private theorem nat_add_mul (a b k : Nat) : (a + b) * k = a * k + b * k :=
+  calc
+    (a + b) * k = k * (a + b) := Nat.mul_comm _ _
+    _           = k * a + k * b := nat_mul_add k a b
+    _           = a * k + b * k := (congrArg (· + k * b) (Nat.mul_comm k a)).trans (congrArg (a * k + ·) (Nat.mul_comm k b))
+
+private theorem nat_mul_assoc (a b : Nat) : ∀ c : Nat, (a * b) * c = a * (b * c)
+  | 0 => rfl
+  | c + 1 =>
+    calc
+      (a * b) * (c + 1) = (a * b) * c + a * b := rfl
+      _                 = a * (b * c) + a * b := congrArg (· + a * b) (nat_mul_assoc a b c)
+      _                 = a * (b * c + b) := (nat_mul_add a (b * c) b).symm
+      _                 = a * (b * (c + 1)) := rfl
+
 /-- Exact four-quadrant unsigned multiplication identity for arbitrary naturals `a, b`. -/
 theorem byteSplit_mul_exact (a b : Nat) :
     a * b =
@@ -68,31 +96,56 @@ theorem byteSplit_mul_exact (a b : Nat) :
       byteLo a * byteLo b := by
   have ha := (byteSplit_reconstruct a).symm
   have hb := (byteSplit_reconstruct b).symm
-  conv => lhs; rw [ha, hb]
-  rw [Nat.add_mul, Nat.mul_add, Nat.mul_add]
-  have hHH : byteHi a * byteBase * (byteHi b * byteBase) = byteSq * (byteHi a * byteHi b) := by
-    rw [Nat.mul_assoc (byteHi a) byteBase (byteHi b * byteBase)]
-    rw [Nat.mul_comm byteBase (byteHi b * byteBase)]
-    rw [Nat.mul_assoc (byteHi b) byteBase byteBase]
-    rw [← Nat.mul_assoc (byteHi a) (byteHi b) (byteBase * byteBase)]
-    rw [Nat.mul_comm (byteHi a * byteHi b) (byteBase * byteBase)]
-    rfl
-  have hHL : byteHi a * byteBase * byteLo b = byteBase * (byteHi a * byteLo b) := by
-    rw [Nat.mul_comm (byteHi a) byteBase, Nat.mul_assoc]
-  have hLH : byteLo a * (byteHi b * byteBase) = byteBase * (byteLo a * byteHi b) := by
-    rw [← Nat.mul_assoc, Nat.mul_comm (byteLo a * byteHi b) byteBase]
-  rw [hHH, hHL, hLH]
-  rw [Nat.mul_add byteBase (byteHi a * byteLo b) (byteLo a * byteHi b)]
-  rw [Nat.add_assoc (byteSq * (byteHi a * byteHi b))]
-  rw [Nat.add_assoc (byteSq * (byteHi a * byteHi b))]
-  rw [← Nat.add_assoc (byteSq * (byteHi a * byteHi b))
-        (byteBase * (byteHi a * byteLo b) + byteBase * (byteLo a * byteHi b))
-        (byteLo a * byteLo b)]
-  rw [Nat.add_assoc (byteSq * (byteHi a * byteHi b))
-        (byteBase * (byteHi a * byteLo b))
-        (byteBase * (byteLo a * byteHi b))]
-  rw [Nat.add_assoc (byteSq * (byteHi a * byteHi b))]
-  rw [Nat.add_assoc (byteBase * (byteHi a * byteLo b))]
+  have hHH : byteHi a * byteBase * (byteHi b * byteBase) = byteSq * (byteHi a * byteHi b) :=
+    calc
+      byteHi a * byteBase * (byteHi b * byteBase)
+          = byteHi a * (byteBase * (byteHi b * byteBase)) := nat_mul_assoc _ _ _
+      _   = byteHi a * ((byteHi b * byteBase) * byteBase) := congrArg (byteHi a * ·) (Nat.mul_comm _ _)
+      _   = byteHi a * (byteHi b * (byteBase * byteBase)) := congrArg (byteHi a * ·) (nat_mul_assoc _ _ _)
+      _   = (byteHi a * byteHi b) * (byteBase * byteBase) := (nat_mul_assoc _ _ _).symm
+      _   = (byteBase * byteBase) * (byteHi a * byteHi b) := Nat.mul_comm _ _
+      _   = byteSq * (byteHi a * byteHi b) := rfl
+  have hHL : byteHi a * byteBase * byteLo b = byteBase * (byteHi a * byteLo b) :=
+    (congrArg (· * byteLo b) (Nat.mul_comm (byteHi a) byteBase)).trans (nat_mul_assoc _ _ _)
+  have hLH : byteLo a * (byteHi b * byteBase) = byteBase * (byteLo a * byteHi b) :=
+    ((nat_mul_assoc _ _ _).symm).trans (Nat.mul_comm _ byteBase)
+  have hAdd2 :
+      byteBase * (byteHi a * byteLo b) + byteBase * (byteLo a * byteHi b) =
+      byteBase * (byteHi a * byteLo b + byteLo a * byteHi b) :=
+    (nat_mul_add byteBase (byteHi a * byteLo b) (byteLo a * byteHi b)).symm
+  calc
+    a * b
+        = (byteHi a * byteBase + byteLo a) * (byteHi b * byteBase + byteLo b) :=
+            (congrArg (· * b) ha).trans (congrArg ((byteHi a * byteBase + byteLo a) * ·) hb)
+    _   = byteHi a * byteBase * (byteHi b * byteBase + byteLo b) +
+          byteLo a * (byteHi b * byteBase + byteLo b) := nat_add_mul _ _ _
+    _   = (byteHi a * byteBase * (byteHi b * byteBase) + byteHi a * byteBase * byteLo b) +
+          (byteLo a * (byteHi b * byteBase) + byteLo a * byteLo b) :=
+            (congrArg (· + (byteLo a * (byteHi b * byteBase + byteLo b))) (nat_mul_add _ _ _)).trans
+              (congrArg ((byteHi a * byteBase * (byteHi b * byteBase) + byteHi a * byteBase * byteLo b) + ·) (nat_mul_add _ _ _))
+    _   = (byteSq * (byteHi a * byteHi b) + byteBase * (byteHi a * byteLo b)) +
+          (byteBase * (byteLo a * byteHi b) + byteLo a * byteLo b) := by
+            have hL : byteHi a * byteBase * (byteHi b * byteBase) + byteHi a * byteBase * byteLo b =
+                      byteSq * (byteHi a * byteHi b) + byteBase * (byteHi a * byteLo b) :=
+              (congrArg (· + byteHi a * byteBase * byteLo b) hHH).trans
+                (congrArg (byteSq * (byteHi a * byteHi b) + ·) hHL)
+            have hR : byteLo a * (byteHi b * byteBase) + byteLo a * byteLo b =
+                      byteBase * (byteLo a * byteHi b) + byteLo a * byteLo b :=
+              congrArg (· + byteLo a * byteLo b) hLH
+            exact (congrArg (· + (byteLo a * (byteHi b * byteBase) + byteLo a * byteLo b)) hL).trans
+              (congrArg ((byteSq * (byteHi a * byteHi b) + byteBase * (byteHi a * byteLo b)) + ·) hR)
+    _   = byteSq * (byteHi a * byteHi b) +
+          (byteBase * (byteHi a * byteLo b) +
+           (byteBase * (byteLo a * byteHi b) + byteLo a * byteLo b)) := nat_add_assoc _ _ _
+    _   = byteSq * (byteHi a * byteHi b) +
+          ((byteBase * (byteHi a * byteLo b) + byteBase * (byteLo a * byteHi b)) +
+           byteLo a * byteLo b) := congrArg (_ + ·) (nat_add_assoc _ _ _).symm
+    _   = byteSq * (byteHi a * byteHi b) +
+          (byteBase * (byteHi a * byteLo b) + byteBase * (byteLo a * byteHi b)) +
+          byteLo a * byteLo b := (nat_add_assoc _ _ _).symm
+    _   = byteSq * (byteHi a * byteHi b) +
+          byteBase * (byteHi a * byteLo b + byteLo a * byteHi b) +
+          byteLo a * byteLo b := congrArg (· + _) (congrArg (_ + ·) hAdd2)
 
 /-- Exact unsigned natural dot product over two lists. -/
 def dotNat : List Nat → List Nat → Nat
@@ -108,21 +161,22 @@ def byteSplitDotNat (xs ys : List Nat) : Nat :=
   let ll := dotNat (xs.map byteLo) (ys.map byteLo)
   byteSq * hh + byteBase * (hl + lh) + ll
 
+private theorem add2_combine (a1 b1 a2 b2 : Nat) :
+    (a1 + b1) + (a2 + b2) = (a1 + a2) + (b1 + b2) :=
+  calc
+    (a1 + b1) + (a2 + b2)
+        = a1 + (b1 + (a2 + b2)) := nat_add_assoc a1 b1 (a2 + b2)
+    _   = a1 + ((b1 + a2) + b2) := congrArg (a1 + ·) (nat_add_assoc b1 a2 b2).symm
+    _   = a1 + ((a2 + b1) + b2) := congrArg (fun t => a1 + (t + b2)) (Nat.add_comm b1 a2)
+    _   = a1 + (a2 + (b1 + b2)) := congrArg (a1 + ·) (nat_add_assoc a2 b1 b2)
+    _   = (a1 + a2) + (b1 + b2) := (nat_add_assoc a1 a2 (b1 + b2)).symm
+
 private theorem add3_combine (a1 b1 c1 a2 b2 c2 : Nat) :
-    (a1 + b1 + c1) + (a2 + b2 + c2) = (a1 + a2) + (b1 + b2) + (c1 + c2) := by
-  rw [Nat.add_assoc (a1 + b1) c1 (a2 + b2 + c2)]
-  rw [Nat.add_comm c1 (a2 + b2 + c2)]
-  rw [← Nat.add_assoc (a1 + b1) (a2 + b2 + c2) c1]
-  rw [← Nat.add_assoc (a1 + b1) (a2 + b2) c2]
-  rw [Nat.add_assoc ((a1 + b1) + (a2 + b2)) c2 c1]
-  rw [Nat.add_comm c2 c1]
-  have hAB : (a1 + b1) + (a2 + b2) = (a1 + a2) + (b1 + b2) := by
-    rw [Nat.add_assoc a1 b1 (a2 + b2)]
-    rw [← Nat.add_assoc b1 a2 b2]
-    rw [Nat.add_comm b1 a2]
-    rw [Nat.add_assoc a2 b1 b2]
-    rw [← Nat.add_assoc a1 a2 (b1 + b2)]
-  rw [hAB]
+    (a1 + b1 + c1) + (a2 + b2 + c2) = (a1 + a2) + (b1 + b2) + (c1 + c2) :=
+  calc
+    (a1 + b1 + c1) + (a2 + b2 + c2)
+        = ((a1 + b1) + (a2 + b2)) + (c1 + c2) := add2_combine (a1 + b1) c1 (a2 + b2) c2
+    _   = ((a1 + a2) + (b1 + b2)) + (c1 + c2) := congrArg (· + (c1 + c2)) (add2_combine a1 b1 a2 b2)
 
 /-- Bit-for-bit natural-number equivalence between direct unsigned dot product and
     four-quadrant 8-bit byte-sliced dot product for EVERY pair of lists (zero axioms). -/
@@ -133,32 +187,41 @@ theorem byteSplitDotNat_eq_dotNat : ∀ (xs ys : List Nat), byteSplitDotNat xs y
     have ih := byteSplitDotNat_eq_dotNat xs ys
     unfold byteSplitDotNat at ih ⊢
     dsimp only [List.map, dotNat]
-    rw [← ih, byteSplit_mul_exact x y]
-    rw [Nat.mul_add byteSq, Nat.add_assoc]
-    have hMid :
-        (byteHi x * byteLo y + dotNat (xs.map byteHi) (ys.map byteLo)) +
-          (byteLo x * byteHi y + dotNat (xs.map byteLo) (ys.map byteHi)) =
-        (byteHi x * byteLo y + byteLo x * byteHi y) +
-          (dotNat (xs.map byteHi) (ys.map byteLo) + dotNat (xs.map byteLo) (ys.map byteHi)) := by
-      rw [Nat.add_assoc (byteHi x * byteLo y)]
-      rw [← Nat.add_assoc (dotNat (xs.map byteHi) (ys.map byteLo)) (byteLo x * byteHi y)]
-      rw [Nat.add_comm (dotNat (xs.map byteHi) (ys.map byteLo)) (byteLo x * byteHi y)]
-      rw [Nat.add_assoc (byteLo x * byteHi y)]
-      rw [← Nat.add_assoc (byteHi x * byteLo y)]
-    rw [hMid, Nat.mul_add byteBase]
-    rw [← Nat.add_assoc
-          (byteSq * (byteHi x * byteHi y) + byteSq * dotNat (xs.map byteHi) (ys.map byteHi))]
-    rw [← add3_combine
-          (byteSq * (byteHi x * byteHi y))
-          (byteBase * (byteHi x * byteLo y + byteLo x * byteHi y))
-          (byteLo x * byteLo y)
-          (byteSq * dotNat (xs.map byteHi) (ys.map byteHi))
-          (byteBase * (dotNat (xs.map byteHi) (ys.map byteLo) + dotNat (xs.map byteLo) (ys.map byteHi)))
-          (dotNat (xs.map byteLo) (ys.map byteLo))]
-    rw [Nat.add_assoc (byteSq * (byteHi x * byteHi y))
-          (byteBase * (byteHi x * byteLo y + byteLo x * byteHi y))]
-    rw [Nat.add_assoc (byteSq * (byteHi x * byteHi y) +
-          byteBase * (byteHi x * byteLo y + byteLo x * byteHi y))]
+    let hh := dotNat (xs.map byteHi) (ys.map byteHi)
+    let hl := dotNat (xs.map byteHi) (ys.map byteLo)
+    let lh := dotNat (xs.map byteLo) (ys.map byteHi)
+    let ll := dotNat (xs.map byteLo) (ys.map byteLo)
+    calc
+      byteSq * (byteHi x * byteHi y + hh) +
+        byteBase * ((byteHi x * byteLo y + hl) + (byteLo x * byteHi y + lh)) +
+        (byteLo x * byteLo y + ll)
+          = (byteSq * (byteHi x * byteHi y) + byteSq * hh) +
+            byteBase * ((byteHi x * byteLo y + byteLo x * byteHi y) + (hl + lh)) +
+            (byteLo x * byteLo y + ll) := by
+              have h1 := nat_mul_add byteSq (byteHi x * byteHi y) hh
+              have h2 := congrArg (byteBase * ·) (add2_combine (byteHi x * byteLo y) hl (byteLo x * byteHi y) lh)
+              exact congrArg (· + (byteLo x * byteLo y + ll))
+                ((congrArg (· + byteBase * ((byteHi x * byteLo y + hl) + (byteLo x * byteHi y + lh))) h1).trans
+                  (congrArg ((byteSq * (byteHi x * byteHi y) + byteSq * hh) + ·) h2))
+      _   = (byteSq * (byteHi x * byteHi y) + byteSq * hh) +
+            (byteBase * (byteHi x * byteLo y + byteLo x * byteHi y) + byteBase * (hl + lh)) +
+            (byteLo x * byteLo y + ll) :=
+              congrArg (· + (byteLo x * byteLo y + ll))
+                (congrArg ((byteSq * (byteHi x * byteHi y) + byteSq * hh) + ·)
+                  (nat_mul_add byteBase (byteHi x * byteLo y + byteLo x * byteHi y) (hl + lh)))
+      _   = (byteSq * (byteHi x * byteHi y) + byteBase * (byteHi x * byteLo y + byteLo x * byteHi y) +
+             byteLo x * byteLo y) +
+            (byteSq * hh + byteBase * (hl + lh) + ll) :=
+              (add3_combine
+                (byteSq * (byteHi x * byteHi y))
+                (byteBase * (byteHi x * byteLo y + byteLo x * byteHi y))
+                (byteLo x * byteLo y)
+                (byteSq * hh)
+                (byteBase * (hl + lh))
+                ll).symm
+      _   = x * y + dotNat xs ys :=
+              (congrArg (· + (byteSq * hh + byteBase * (hl + lh) + ll)) (byteSplit_mul_exact x y).symm).trans
+                (congrArg (x * y + ·) ih)
 
 /-- Bridge: `DyadicCarrier.posInner` is literally `dotNat` of `posOffset`-mapped lists. -/
 theorem posInner_eq_dotNat {B W : Nat} :
@@ -166,8 +229,8 @@ theorem posInner_eq_dotNat {B W : Nat} :
       posInner xs ys = dotNat (xs.map posOffset) (ys.map posOffset)
   | [], _ => rfl
   | _ :: _, [] => rfl
-  | x :: xs, y :: ys => by
-    simp only [posInner, List.map, dotNat, posInner_eq_dotNat xs ys]
+  | x :: xs, y :: ys =>
+    congrArg (posOffset x * posOffset y + ·) (posInner_eq_dotNat xs ys)
 
 /-- End-to-end zero-axiom theorem: resolving a byte-sliced `u8 × u8` `PositiveU16` inner product
     is 100% bit-identical to exact rational `DyadicCarrier.fusedInnerAcc.resolve`. -/

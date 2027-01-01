@@ -1,0 +1,55 @@
+{
+  "tokenizer": "mdl_v16384.json",
+  "vocab_size": 16384,
+  "c_bits": 14,
+  "T": 1024,
+  "train_seqs": 92160,
+  "train_target_tokens": 94371840,
+  "matched_bytes_raw": 281342957,
+  "matched_bytes_v16k_tokens": 66542338,
+  "matched_bytes_step_at_131k_tok_per_step": 508,
+  "data_gz": "a5_v16k_t1024_94m.u16.gz",
+  "data_gz_bytes": 138625881,
+  "data_gz_sha256": "341e3a764ff885225081ae158fe9732d12d540a2a3f72cbaddf6c456952f8dbc",
+  "tokenizer_stats": {
+    "vocab_size": 16384,
+    "merges": 16123,
+    "last_freq": 81,
+    "wall_s": 51.3
+  },
+  "sets": {
+    "conv_val": {
+      "prefix_hex": "497361",
+      "target_bytes": 53160,
+      "target_sha256": "b0155771b9f9ea05b994fb471c88fe35b01d5a66262c9a9e15f1a7908988e05d",
+      "control_bpb_recounted": "1.044495",
+      "u32_path": "conv_val_v16384.u32",
+      "u32_sha256": "e7a0049cf548c94dd2bc3251f05f90e130fb6755826d688e0e49d7c4144513a8",
+      "skip": 1,
+      "count": 12597,
+      "padded": 13312,
+      "bytes_per_tok": 4.2201
+    },
+    "found_v3_val": {
+      "prefix_hex": "4d697373",
+      "target_bytes": 50911,
+      "target_sha256": "4b5db20089ed4006f1038d0707c1fcf505bc05bda772f50007239f2359cc36e4",
+      "control_bpb_recounted": "1.057620",
+      "u32_path": "found_v3_val_v16384.u32",
+      "u32_sha256": "84aab39d6d2232a2da30984aea56e044fad6b4896d31bd34a6d94524c1f0d79e",
+      "skip": 1,
+      "count": 12677,
+      "padded": 13312,
+      "bytes_per_tok": 4.016
+    },
+    "clean_val": {
+      "target_bytes": 220035,
+      "u32_path": "clean_val_v16384.u32",
+      "skip": 0,
+      "count": 48892,
+      "padded": 49152,
+      "bytes_per_tok": 4.5004
+    }
+  },
+  "total_wall_s": 214.1
+}
