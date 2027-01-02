@@ -6584,3 +6584,93 @@ __global__ void prod_attn_bwd_kv_pos16_mma_u8(
         }
     }
 }
+
+/* ============================================================================
+ * EXACT TARGET-SPLIT `pos16=7` LM-HEAD BACKWARD KERNELS
+ * Algebraically splits `dlogits[r, v] = dlogits_off[r, v] + 1_{v = y_r} * g_tgt[r]`
+ * so the `-0.95` target spike is computed in exact 24-bit arithmetic while per-row /
+ * per-col 13-bit `pos16` zooms in 100x-16,384x on smooth non-negative off-target
+ * gradients `p_v * rho_v` (eliminating `1/V` underflow at `V = 16,384`!).
+ * ============================================================================ */
+
+__global__ void prod_dlogits_extract_target(
+    uint64_t       *dlogits, /* [N, V] in-place: zeroes out dlogits[r, targets[r]] */
+    const uint32_t *targets, /* [N] */
+    uint64_t       *g_tgt,   /* [N] receives exact 24-bit target gradient */
+    Cfg6            cfg_s    /* [N, V] */)
+{
+    uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t N = cfg_s.v[0], V = cfg_s.v[1];
+    if (r >= N) return;
+    uint32_t y = targets[r];
+    if (y < V) {
+        uint64_t idx = (uint64_t)r * (uint64_t)V + (uint64_t)y;
+        g_tgt[r] = dlogits[idx];
+        dlogits[idx] = 0ULL;
+    } else {
+        g_tgt[r] = 0ULL;
+    }
+}
+
+__global__ void prod_wout_dx_add_target(
+    const uint64_t *g_tgt,   /* [N] */
+    const uint32_t *targets, /* [N] */
+    const uint64_t *W_out,   /* [V, d] */
+    uint64_t       *dX,      /* [N, d] accumulates exact shifted target term */
+    Cfg6            cfg_s,   /* [N, V, d, logit_shift] */
+    uint32_t       *err_flags)
+{
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t r = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t N = cfg_s.v[0], V = cfg_s.v[1], d = cfg_s.v[2], sh = cfg_s.v[3];
+    if (r >= N || c >= d) return;
+    uint32_t y = targets[r];
+    if (y >= V) return;
+    uint64_t gt = g_tgt[r];
+    if (gt == 0ULL) return;
+    uint64_t ww = W_out[(uint64_t)y * (uint64_t)d + (uint64_t)c];
+    if (ww == 0ULL) return;
+    dp64_t dg = dp64_unpack(gt, err_flags);
+    dp64_t dw = dp64_unpack(ww, err_flags);
+    if (dg.present == 0U || dw.present == 0U) return;
+    uint64_t mag = u128_round_div_pow2(u128_mul64(dg.mag, dw.mag), UNISON_B + sh, err_flags);
+    if (mag == 0ULL) return;
+    uint64_t term = dp64_pack_checked(dg.dir ^ dw.dir, mag, err_flags);
+    uint64_t idx = (uint64_t)r * (uint64_t)d + (uint64_t)c;
+    dX[idx] = dp64_add(dX[idx], term, err_flags);
+}
+
+__global__ void prod_wout_dw_add_target_csr(
+    const uint32_t *occ_start, /* [V + 1] */
+    const uint32_t *occ_pos,   /* [N] */
+    const uint64_t *g_tgt,     /* [N] */
+    const uint64_t *nf_out,    /* [N, d] */
+    uint64_t       *G_Wout,    /* [V, d] accumulates exact shifted target dW */
+    Cfg6            cfg_s,     /* [V, d, logit_shift] */
+    uint32_t       *err_flags)
+{
+    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t v = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t V = cfg_s.v[0], d = cfg_s.v[1], sh = cfg_s.v[2];
+    if (v >= V || c >= d) return;
+    uint32_t s0 = occ_start[v];
+    uint32_t s1 = occ_start[v + 1U];
+    if (s0 == s1) return;
+    acc128_t acc = acc128_empty();
+    for (uint32_t p = s0; p < s1; ++p) {
+        uint32_t r = occ_pos[p];
+        uint64_t gt = g_tgt[r];
+        if (gt == 0ULL) continue;
+        uint64_t nf = nf_out[(uint64_t)r * (uint64_t)d + (uint64_t)c];
+        if (nf == 0ULL) continue;
+        dp64_t dg = dp64_unpack(gt, err_flags);
+        dp64_t dn = dp64_unpack(nf, err_flags);
+        if (dg.present != 0U && dn.present != 0U) {
+            acc128_add_u128(acc, dg.dir ^ dn.dir, u128_mul64(dg.mag, dn.mag), err_flags);
+        }
+    }
+    uint64_t term = acc128_resolve_shift(acc, UNISON_B + sh, err_flags);
+    if (term == 0ULL) return;
+    uint64_t idx = (uint64_t)v * (uint64_t)d + (uint64_t)c;
+    G_Wout[idx] = dp64_add(G_Wout[idx], term, err_flags);
+}

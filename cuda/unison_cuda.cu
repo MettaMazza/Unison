@@ -438,6 +438,9 @@ typedef struct {
     uint32_t *doc_start;
     uint32_t *occ_start;
     uint32_t *occ_pos;
+    uint32_t *tgt_occ_start;
+    uint32_t *tgt_occ_pos;
+    uint64_t *g_tgt;
     std::vector<uint32_t> h_tokens;
     std::vector<uint32_t> h_targets;
     std::vector<uint32_t> h_doc_start;
@@ -639,8 +642,11 @@ static void alloc_model_buffers(CudaCtx *ctx, ModelCfg cfg, uint32_t B_seq,
     mb->tokens_buf  = dev_alloc_u32(N);
     mb->targets_buf = dev_alloc_u32(N);
     mb->doc_start   = dev_alloc_u32(N);
-    mb->occ_start   = dev_alloc_u32((size_t)cfg.V + 1U);
-    mb->occ_pos     = dev_alloc_u32(N);
+    mb->occ_start     = dev_alloc_u32((size_t)cfg.V + 1U);
+    mb->occ_pos       = dev_alloc_u32(N);
+    mb->tgt_occ_start = dev_alloc_u32((size_t)cfg.V + 1U);
+    mb->tgt_occ_pos   = dev_alloc_u32(N);
+    mb->g_tgt         = dev_alloc_u64(N);
     mb->h_tokens.assign(N, 0U);
     mb->h_targets.assign(N, 0U);
     mb->h_doc_start.assign(N, 0U);
@@ -1145,6 +1151,26 @@ static void build_embed_csr_and_upload(ModelBuffers *mb) {
     os_cuda_check(cudaMemcpy(mb->occ_pos, mb->h_occ_pos.data(), (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload occ_pos");
 }
 
+static void build_target_csr_and_upload(ModelBuffers *mb) {
+    uint32_t N = mb->N_tok;
+    uint32_t V = mb->cfg.V;
+    std::fill(mb->h_occ_start.begin(), mb->h_occ_start.end(), 0U);
+    for (uint32_t i = 0U; i < N; ++i) {
+        if (mb->h_targets[i] < V) mb->h_occ_start[mb->h_targets[i] + 1U] += 1U;
+    }
+    for (uint32_t v = 0U; v < V; ++v) mb->h_occ_start[v + 1U] += mb->h_occ_start[v];
+    std::vector<uint32_t> cursor(mb->h_occ_start.begin(), mb->h_occ_start.begin() + V);
+    for (uint32_t i = 0U; i < N; ++i) {
+        uint32_t tv = mb->h_targets[i];
+        if (tv < V) {
+            mb->h_occ_pos[cursor[tv]] = i;
+            cursor[tv] += 1U;
+        }
+    }
+    os_cuda_check(cudaMemcpy(mb->tgt_occ_start, mb->h_occ_start.data(), ((size_t)V + 1U) * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload tgt_occ_start");
+    os_cuda_check(cudaMemcpy(mb->tgt_occ_pos, mb->h_occ_pos.data(), (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice), "upload tgt_occ_pos");
+}
+
 static void run_layer_forward(CudaCtx *ctx, ModelBuffers *mb, const uint64_t *Wbuf,
                               uint32_t l, uint64_t *cur_x, uint64_t *next_x) {
     ModelCfg cfg = mb->cfg;
@@ -1333,7 +1359,17 @@ static void run_backward(CudaCtx *ctx, ModelBuffers *mb, uint32_t zero_grad_firs
         launch_zero(mb->G, (uint32_t)pl->total_params);
     }
 
-    if (ctx->use_pos16 >= 6U) {
+    if (ctx->use_pos16 >= 7U) {
+        build_target_csr_and_upload(mb);
+        prod_dlogits_extract_target<<<dim3(ceil_div_u32(N, 256U), 1U, 1U), dim3(256U, 1U, 1U)>>>(
+            mb->dlogits, mb->targets_buf, mb->g_tgt, make_cfg6(N, cfg.V));
+        launch_gemm_nn(ctx, mb->dlogits, mb->W + pl->off_Wout, mb->dn_tmp, N, d, cfg.V, cfg.logit_shift, 0U);
+        prod_wout_dx_add_target<<<dim3(ceil_div_u32(d, 32U), ceil_div_u32(N, 8U), 1U), dim3(32U, 8U, 1U)>>>(
+            mb->g_tgt, mb->targets_buf, mb->W + pl->off_Wout, mb->dn_tmp, make_cfg6(N, cfg.V, d, cfg.logit_shift), ctx->err_buf);
+        launch_gemm_tn(ctx, mb->dlogits, mb->nf_out, mb->G + pl->off_Wout, N, cfg.V, d, cfg.logit_shift, 1U);
+        prod_wout_dw_add_target_csr<<<dim3(ceil_div_u32(d, 32U), ceil_div_u32(cfg.V, 8U), 1U), dim3(32U, 8U, 1U)>>>(
+            mb->tgt_occ_start, mb->tgt_occ_pos, mb->g_tgt, mb->nf_out, mb->G + pl->off_Wout, make_cfg6(cfg.V, d, cfg.logit_shift), ctx->err_buf);
+    } else if (ctx->use_pos16 >= 6U) {
         launch_gemm_nn(ctx, mb->dlogits, mb->W + pl->off_Wout, mb->dn_tmp, N, d, cfg.V, cfg.logit_shift, 0U);
         launch_gemm_tn(ctx, mb->dlogits, mb->nf_out, mb->G + pl->off_Wout, N, cfg.V, d, cfg.logit_shift, 1U);
     } else {
@@ -1872,7 +1908,15 @@ static uint32_t run_app(const CliArgs &args) {
         }
         uint64_t loss_diffs = ((lo0 != lo1) ? 1ULL : 0ULL) + ((hi0 != hi1) ? 1ULL : 0ULL);
 
-        /* 3. Exact 0-bit parity of --grad-ckpt 1 vs 0 on pos16=6 (full per-row u8x8 everywhere!) */
+        /* 3. Exact 0-bit parity of --grad-ckpt 1 vs 0 on pos16=6 + pos16=7 exact target-split verification */
+        ctx.use_pos16 = 0U; ctx.use_mma_u8 = 0U; ctx.use_grad_ckpt = 0U;
+        uint64_t lo0b = 0ULL, hi0b = 0ULL;
+        run_forward(&ctx, &mb, mb.W, 1U, &lo0b, &hi0b);
+        run_backward(&ctx, &mb, 1U);
+        size_t wout_n = (size_t)cfg.V * (size_t)cfg.d;
+        std::vector<uint64_t> gWoutB24(wout_n);
+        os_cuda_check(cudaMemcpy(gWoutB24.data(), mb.G + mb.pl.off_Wout, wout_n * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gWoutB24");
+
         ctx.use_pos16 = 6U; ctx.use_mma_u8 = 1U; ctx.use_grad_ckpt = 0U;
         uint64_t lo6a = 0ULL, hi6a = 0ULL, lo6b = 0ULL, hi6b = 0ULL;
         run_forward(&ctx, &mb, mb.W, 1U, &lo6a, &hi6a);
@@ -1894,9 +1938,46 @@ static uint32_t run_app(const CliArgs &args) {
         }
         uint64_t ckpt_loss_diffs = ((lo6a != lo6b) ? 1ULL : 0ULL) + ((hi6a != hi6b) ? 1ULL : 0ULL);
 
-        /* 4. Pure-SFT Hermite smooth cosine schedule smoke check (5 steps, step_policy=3, pos16=6, grad_ckpt=1, ef=0) */
+        /* 3b. pos16=7 exact target-split W_out backward: 0-bit grad_ckpt parity + Q24 error vs exact b24 */
+        ctx.use_pos16 = 7U; ctx.use_mma_u8 = 1U; ctx.use_grad_ckpt = 0U;
+        uint64_t lo7a = 0ULL, hi7a = 0ULL, lo7b = 0ULL, hi7b = 0ULL;
+        run_forward(&ctx, &mb, mb.W, 1U, &lo7a, &hi7a);
+        run_backward(&ctx, &mb, 1U);
+        std::vector<uint64_t> gP7(mb.pl.total_params);
+        os_cuda_check(cudaMemcpy(gP7.data(), mb.G, gP7.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gP7");
+
+        ctx.use_grad_ckpt = 1U;
+        run_forward(&ctx, &mbC, mbC.W, 1U, &lo7b, &hi7b);
+        run_backward(&ctx, &mbC, 1U);
+        std::vector<uint64_t> gP7c(mbC.pl.total_params);
+        os_cuda_check(cudaMemcpy(gP7c.data(), mbC.G, gP7c.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost), "mma gP7c");
+        uint64_t p7_ckpt_grad_diffs = 0ULL;
+        for (size_t i = 0U; i < gP7.size(); ++i) {
+            if (gP7[i] != gP7c[i]) p7_ckpt_grad_diffs += 1ULL;
+        }
+        uint64_t p7_ckpt_loss_diffs = ((lo7a != lo7b) ? 1ULL : 0ULL) + ((hi7a != hi7b) ? 1ULL : 0ULL);
+
+        auto dp64_abs_diff = [](uint64_t a, uint64_t b) -> uint64_t {
+            uint32_t da = (uint32_t)(a >> 63U), db = (uint32_t)(b >> 63U);
+            uint64_t ma = a & UNISON_MAG64, mbv = b & UNISON_MAG64;
+            if (da == db) return (ma >= mbv) ? (ma - mbv) : (mbv - ma);
+            return ma + mbv;
+        };
+        uint64_t p6_wout_max = 0ULL, p7_wout_max = 0ULL;
+        uint64_t p6_wout_sum = 0ULL, p7_wout_sum = 0ULL;
+        for (size_t i = 0U; i < wout_n; ++i) {
+            uint64_t ref = gWoutB24[i];
+            uint64_t e6 = dp64_abs_diff(gP6[mb.pl.off_Wout + i], ref);
+            uint64_t e7 = dp64_abs_diff(gP7[mb.pl.off_Wout + i], ref);
+            if (e6 > p6_wout_max) p6_wout_max = e6;
+            if (e7 > p7_wout_max) p7_wout_max = e7;
+            p6_wout_sum += e6;
+            p7_wout_sum += e7;
+        }
+
+        /* 4. Pure-SFT Hermite smooth cosine schedule smoke check (5 steps, step_policy=13, pos16=7, grad_ckpt=1, ef=0) */
         for (uint32_t s = 1U; s <= 5U; ++s) {
-            run_forward(&ctx, &mbC, mbC.W, 1U, &lo6b, &hi6b);
+            run_forward(&ctx, &mbC, mbC.W, 1U, &lo7b, &hi7b);
             run_backward(&ctx, &mbC, 1U);
             launch_opt_dir(&ctx, &mbC, s, 0U);
             uint32_t eta_q24 = dyadic_hermite_schedule_q24(1007U, 10066U, 2U, 5U, s);
@@ -1913,12 +1994,19 @@ static uint32_t run_app(const CliArgs &args) {
                      " attn_grad_diffs=" + os_u64_str(grad_diffs) +
                      " ckpt_loss_diffs=" + os_u64_str(ckpt_loss_diffs) +
                      " ckpt_grad_diffs=" + os_u64_str(ckpt_grad_diffs) +
+                     " p7_ckpt_loss_diffs=" + os_u64_str(p7_ckpt_loss_diffs) +
+                     " p7_ckpt_grad_diffs=" + os_u64_str(p7_ckpt_grad_diffs) +
+                     " p6_wout_max=" + os_u64_str(p6_wout_max) +
+                     " p7_wout_max=" + os_u64_str(p7_wout_max) +
+                     " p6_wout_sum=" + os_u64_str(p6_wout_sum) +
+                     " p7_wout_sum=" + os_u64_str(p7_wout_sum) +
                      " total_grads=" + os_u64_str(gRef.size()) +
-                     " hermite_p6_step5_loss=[" + os_q40_decimal6(lo6b) + "," + os_q40_decimal6(hi6b) + "]" +
+                     " hermite_p7_step5_loss=[" + os_q40_decimal6(lo7b) + "," + os_q40_decimal6(hi7b) + "]" +
                      " ef=" + os_u64_str(ef) + "\n");
         return (ef == 0U && gemm_diffs == 0ULL && splitk_diffs == 0ULL &&
                 loss_diffs == 0ULL && grad_diffs == 0ULL &&
-                ckpt_loss_diffs == 0ULL && ckpt_grad_diffs == 0ULL) ? 0U : 1U;
+                ckpt_loss_diffs == 0ULL && ckpt_grad_diffs == 0ULL &&
+                p7_ckpt_loss_diffs == 0ULL && p7_ckpt_grad_diffs == 0ULL) ? 0U : 1U;
     }
 
     if (os_has_flag(args, "--check-v21-parity")) {
