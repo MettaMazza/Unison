@@ -1,0 +1,30 @@
+{
+  "commit": "1dbb724",
+  "gpu": "NVIDIA L4, 23034 MiB, 8.9",
+  "wall_s_total": 54.8,
+  "parity": {
+    "gemm_diffs": 0,
+    "splitk_diffs": 0,
+    "attn_loss_diffs": 0,
+    "attn_grad_diffs": 0,
+    "ckpt_loss_diffs": 0,
+    "ckpt_grad_diffs": 0,
+    "p7_ckpt_loss_diffs": 0,
+    "p7_ckpt_grad_diffs": 0,
+    "total_grads": 393856,
+    "p6_wout_max_q24_err": 4163,
+    "p7_wout_max_q24_err": 2603,
+    "p6_wout_sum_q24_err": 12423329,
+    "p7_wout_sum_q24_err": 4725459,
+    "wout_sum_err_reduction_at_V256": 2.63,
+    "hermite_p7_step5_loss": [5.673303, 5.673303],
+    "doc_iso_diffs": 0,
+    "grad_check_b24_ef": 0,
+    "ef": 0
+  },
+  "benchmarks_l4_pos16_7": {
+    "v2729_t512_b8_ckpt1": {"params": 131443712, "tok_per_sec": 5250, "fwd_ms": 194, "bwd_ms": 548, "opt_ms": 37, "ef": 0},
+    "v16384_t512_b8_ckpt1": {"params": 159409152, "tok_per_sec": 4940, "fwd_ms": 215, "bwd_ms": 568, "opt_ms": 44, "ef": 0},
+    "v16384_t1024_b4_ckpt1": {"params": 159409152, "tok_per_sec": 4246, "fwd_ms": 261, "bwd_ms": 657, "opt_ms": 45, "loss": [9.934967, 9.934967], "ef": 0}
+  }
+}

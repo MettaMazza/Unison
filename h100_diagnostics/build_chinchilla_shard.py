@@ -143,11 +143,17 @@ def has_eval_overlap(raw: bytes, blocked: set[bytes]) -> bool:
     return False
 
 
-def load_human_chat_pool(blocked: set[bytes], seed: int = 2027) -> list[list[tuple[str, str]]]:
-    """Load 100% human-written OASST1 + Dolly-15k multi-turn/Q&A dialogues (0% GPT-4 synthetic)."""
+def load_human_chat_pool(blocked: set[bytes], cache_path: Path, seed: int = 2027) -> list[list[tuple[str, str]]]:
+    """Load 100% human-written OASST1 + Dolly-15k multi-turn/Q&A dialogues (0% GPT-4 synthetic), cached on disk."""
+    rng = random.Random(seed)
+    if cache_path.exists():
+        dialogues = [[(t[0], t[1]) for t in d] for d in json.loads(cache_path.read_text(encoding="utf-8"))]
+        rng.shuffle(dialogues)
+        print(f"[CHAT] Loaded {len(dialogues):,} verified human dialogues from cache {cache_path.name}", flush=True)
+        return dialogues
+
     from datasets import load_dataset
 
-    rng = random.Random(seed)
     dialogues: list[list[tuple[str, str]]] = []
     dropped = 0
 
@@ -219,8 +225,9 @@ def load_human_chat_pool(blocked: set[bytes], seed: int = 2027) -> list[list[tup
         sp = rng.choice(SPEAKERS)
         dialogues.append([(sp, q), ("Unison", resp)])
 
+    cache_path.write_text(json.dumps(dialogues), encoding="utf-8")
     rng.shuffle(dialogues)
-    print(f"[CHAT] Ready: {len(dialogues):,} verified human dialogues (dropped_overlap={dropped})", flush=True)
+    print(f"[CHAT] Ready & cached: {len(dialogues):,} verified human dialogues (dropped_overlap={dropped})", flush=True)
     return dialogues
 
 
@@ -231,9 +238,9 @@ def main() -> None:
     ap.add_argument("--c-src", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--shard-idx", type=int, required=True, help="0-based shard index (0..25 for 2.6B tokens)")
-    ap.add_argument("--shard-tokens", type=int, default=100_663_296, help="Tokens per shard (default 768 steps * 131,072 = 100.66M)")
-    ap.add_argument("--skip-fw-docs", type=int, default=0, help="FineWeb-Edu docs already consumed by earlier shards")
-    ap.add_argument("--skip-wiki-docs", type=int, default=0, help="Wikipedia docs already consumed by earlier shards")
+    ap.add_argument("--shard-tokens", type=int, default=100_663_296, help="Tokens per shard (default 384 steps * 262,144 = 100.66M)")
+    ap.add_argument("--fw-skips-json", type=str, default="{}", help="JSON map {parquet_idx: docs_already_consumed}")
+    ap.add_argument("--wiki-skips-json", type=str, default="{}", help="JSON map {parquet_idx: docs_already_consumed}")
     ap.add_argument("--fw-frac", type=float, default=0.82)
     ap.add_argument("--wiki-frac", type=float, default=0.13)
     args = ap.parse_args()
@@ -241,6 +248,8 @@ def main() -> None:
     from datasets import load_dataset
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    fw_skips = {str(k): int(v) for k, v in json.loads(args.fw_skips_json).items()}
+    wiki_skips = {str(k): int(v) for k, v in json.loads(args.wiki_skips_json).items()}
     t0 = time.time()
     so_path = args.out_dir / "libmdl_fast.so"
     enc = FastMdlWrapper(args.v16k_dir / "mdl_v16384.json", args.c_src, so_path)
@@ -255,11 +264,16 @@ def main() -> None:
     dropped_leak = 0
     dropped_llm = 0
 
-    # 1. Stream FineWeb-Edu (sample-10BT)
-    print(f"[SHARD {args.shard_idx:02d}] Streaming FineWeb-Edu target={target_fw:,} tok (skip={args.skip_fw_docs:,})...", flush=True)
+    # 1. Stream FineWeb-Edu (sample-10BT) with O(1) parquet-file sharding!
     fw_ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-    if args.skip_fw_docs > 0:
-        fw_ds = fw_ds.skip(args.skip_fw_docs)
+    n_fw = max(1, int(getattr(fw_ds, "n_shards", 1)))
+    fw_file_idx = args.shard_idx % n_fw
+    fw_skip = fw_skips.get(str(fw_file_idx), 0)
+    print(f"[SHARD {args.shard_idx:02d}] Streaming FineWeb-Edu parquet {fw_file_idx}/{n_fw} target={target_fw:,} tok (skip={fw_skip:,})...", flush=True)
+    if n_fw > 1:
+        fw_ds = fw_ds.shard(num_shards=n_fw, index=fw_file_idx)
+    if fw_skip > 0:
+        fw_ds = fw_ds.skip(fw_skip)
     fw_tok = 0
     fw_docs_seen = 0
     for row in fw_ds:
@@ -282,11 +296,16 @@ def main() -> None:
             break
     print(f"[SHARD {args.shard_idx:02d}] FineWeb-Edu done: {fw_tok:,} tok from {fw_docs_seen:,} docs ({time.time()-t0:.1f}s)", flush=True)
 
-    # 2. Stream English Wikipedia (20231101.en)
-    print(f"[SHARD {args.shard_idx:02d}] Streaming Wikipedia target={target_wiki:,} tok (skip={args.skip_wiki_docs:,})...", flush=True)
+    # 2. Stream English Wikipedia (20231101.en) with O(1) parquet-file sharding (41 files -> 0 skips for all 26 shards!)
     wiki_ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True)
-    if args.skip_wiki_docs > 0:
-        wiki_ds = wiki_ds.skip(args.skip_wiki_docs)
+    n_wiki = max(1, int(getattr(wiki_ds, "n_shards", 1)))
+    wiki_file_idx = args.shard_idx % n_wiki
+    wiki_skip = wiki_skips.get(str(wiki_file_idx), 0)
+    print(f"[SHARD {args.shard_idx:02d}] Streaming Wikipedia parquet {wiki_file_idx}/{n_wiki} target={target_wiki:,} tok (skip={wiki_skip:,})...", flush=True)
+    if n_wiki > 1:
+        wiki_ds = wiki_ds.shard(num_shards=n_wiki, index=wiki_file_idx)
+    if wiki_skip > 0:
+        wiki_ds = wiki_ds.skip(wiki_skip)
     wiki_tok = 0
     wiki_docs_seen = 0
     for row in wiki_ds:
@@ -308,8 +327,8 @@ def main() -> None:
             break
     print(f"[SHARD {args.shard_idx:02d}] Wikipedia done: {wiki_tok:,} tok from {wiki_docs_seen:,} docs ({time.time()-t0:.1f}s)", flush=True)
 
-    # 3. Clean human dialogue (OASST1 + Dolly-15k)
-    chat_pool = load_human_chat_pool(blocked, seed=2027 + args.shard_idx)
+    # 3. Clean human dialogue (OASST1 + Dolly-15k, cached locally after shard 0)
+    chat_pool = load_human_chat_pool(blocked, args.out_dir / "chat_pool_cache.json", seed=2027 + args.shard_idx)
     chat_tok = 0
     ci = 0
     while chat_tok < target_chat and chat_pool:
@@ -347,10 +366,12 @@ def main() -> None:
         "fw_tok": fw_tok,
         "wiki_tok": wiki_tok,
         "chat_tok": chat_tok,
+        "fw_file_idx": fw_file_idx,
+        "wiki_file_idx": wiki_file_idx,
         "fw_docs_consumed": fw_docs_seen,
         "wiki_docs_consumed": wiki_docs_seen,
-        "next_skip_fw_docs": args.skip_fw_docs + fw_docs_seen,
-        "next_skip_wiki_docs": args.skip_wiki_docs + wiki_docs_seen,
+        "next_fw_file_skip": fw_skip + fw_docs_seen,
+        "next_wiki_file_skip": wiki_skip + wiki_docs_seen,
         "dropped_eval_overlap": dropped_leak,
         "dropped_llm_marker": dropped_llm,
         "wall_s": round(time.time() - t0, 1),
