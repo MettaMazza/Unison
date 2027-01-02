@@ -1,0 +1,249 @@
+{
+  "completed_step": 1440,
+  "tokens_trained": 188743680,
+  "commit": "3fb6e34",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB, 12.0",
+  "wall_s_total": 5903.4,
+  "compute_units_before": 1974.8,
+  "compute_units_after": 1947.6,
+  "compute_units_used": 27.2,
+  "throughput_tok_s": 34543,
+  "comparisons_188m": {
+    "old_m3_ultra_seg45_unison_unsigned_int": {
+      "wall_hours": 44.5,
+      "tok_s": 950,
+      "clean_val_bpb": 1.4711,
+      "found_v3_val_bpb": 1.4410,
+      "conv_val_bpb": 1.5122,
+      "fact_swap": "41/80",
+      "dev_eos": "12/24",
+      "rep4": 0.3826
+    },
+    "step1_control_fp32_bf16": {
+      "clean_val_bpb": 1.3207,
+      "found_v3_val_bpb": 1.2682,
+      "conv_val_bpb": 1.3202,
+      "fact_swap": "41/80",
+      "dev_eos": "13/24",
+      "rep4": 0.4192
+    },
+    "gpt2_124m_10b_reference": {
+      "found_v3_val_bpb": 1.0576,
+      "conv_val_bpb": 1.0445
+    }
+  },
+  "verdict": {
+    "bpb_gain_vs_old_seg45_clean": -0.0823,
+    "bpb_gain_vs_old_seg45_prose": -0.1002,
+    "bpb_gain_vs_old_seg45_conv": -0.0898,
+    "residual_gap_vs_control_fp32_prose": 0.0726,
+    "residual_gap_vs_control_fp32_conv": 0.1022,
+    "chat_and_fact_swap_status": "IT IS STILL FAILING (41/80 = 51.25% coin flip, 0/20 all-four, dev_eos=6/24, rep4=0.5365, looping chat — identical to CONTROL_FP32 41/80 at 188.74M tokens; 2.62B Chinchilla V=16384 T=1024 with --pos16 7 required)."
+  },
+  "milestones": {
+    "step_360": {
+      "label": "UNISON_UNSIGNED_INT_STEP_360",
+      "purity": "UNISON_UNSIGNED_INT (0 floats, 0 signed C++ types in model)",
+      "ckpt": "/content/step4_out/unison_step4_latest.u2ckpt",
+      "clean_val": {
+        "tokens": 65536,
+        "target_bytes": 220035,
+        "nats_per_tok_lo": 3.78948,
+        "nats_per_tok_hi": 3.78948,
+        "bpb": 1.62833,
+        "bpb_lo": 1.62833,
+        "bpb_hi": 1.62833,
+        "ef": 0
+      },
+      "found_v3_val": {
+        "tokens": 17431,
+        "target_bytes": 50911,
+        "nats_per_tok_lo": 3.304248,
+        "nats_per_tok_hi": 3.304248,
+        "bpb": 1.632142,
+        "bpb_lo": 1.632142,
+        "bpb_hi": 1.632142,
+        "ef": 0
+      },
+      "conv_val": {
+        "tokens": 18223,
+        "target_bytes": 53160,
+        "nats_per_tok_lo": 3.426706,
+        "nats_per_tok_hi": 3.426706,
+        "bpb": 1.694674,
+        "bpb_lo": 1.694674,
+        "bpb_hi": 1.694674,
+        "ef": 0
+      },
+      "fact_swap": {
+        "individual_correct": 40,
+        "individual_total": 80,
+        "all_four_correct": 0,
+        "scenarios_total": 20
+      },
+      "dev_eos": "8/24",
+      "rep4": 0.3463,
+      "fixed_probes_raw": {
+        "sky": "There are many different ways to get a lot of time and time to get a lot of time and sunset.  There are many different ways to get a lot of time and a lot of time to get a lot of time and get a lot of",
+        "gravity_followup": "The Moon is a moon of the Moon.[EOS]",
+        "zephyria_recall": " the largest city in the world.\nThe city of Luminus is the largest city in the world. The city is the largest city in the world. The population of the 2020 census, the population of the city is .\nThe city of Luminus is the larg",
+        "sandwich_t1": "It is a good idea to make a lot of people who are in the lunch. If you are a lot of people who are in the lunch, you can find a lot of people who are in the lunch. If you are not, you can find",
+        "sandwich_t2": "If you are a lot of people who are in the lunch, you can find a lot of lunch and lunch.[EOS]",
+        "honesty_missing_info": "Although the morning is a morning of the morning and the morning of the morning is a morning of the morning and the morning is a morning of the morning of a morning and a morning of the"
+      }
+    },
+    "step_720": {
+      "label": "UNISON_UNSIGNED_INT_STEP_720",
+      "purity": "UNISON_UNSIGNED_INT (0 floats, 0 signed C++ types in model)",
+      "ckpt": "/content/step4_out/unison_step4_latest.u2ckpt",
+      "clean_val": {
+        "tokens": 65536,
+        "target_bytes": 220035,
+        "nats_per_tok_lo": 3.43669,
+        "nats_per_tok_hi": 3.43669,
+        "bpb": 1.476737,
+        "bpb_lo": 1.476737,
+        "bpb_hi": 1.476737,
+        "ef": 0
+      },
+      "found_v3_val": {
+        "tokens": 17431,
+        "target_bytes": 50911,
+        "nats_per_tok_lo": 2.921774,
+        "nats_per_tok_hi": 2.921774,
+        "bpb": 1.443218,
+        "bpb_lo": 1.443218,
+        "bpb_hi": 1.443218,
+        "ef": 0
+      },
+      "conv_val": {
+        "tokens": 18223,
+        "target_bytes": 53160,
+        "nats_per_tok_lo": 3.076539,
+        "nats_per_tok_hi": 3.076539,
+        "bpb": 1.521499,
+        "bpb_lo": 1.521499,
+        "bpb_hi": 1.521499,
+        "ef": 0
+      },
+      "fact_swap": {
+        "individual_correct": 40,
+        "individual_total": 80,
+        "all_four_correct": 0,
+        "scenarios_total": 20
+      },
+      "dev_eos": "5/24",
+      "rep4": 0.4483,
+      "fixed_probes_raw": {
+        "sky": "The sky is a bigger and easy to clean. It is a bigger and easy to clean. The sky is a bigger and easy to clean. It is a bigger and easy to clean. You can cle",
+        "gravity_followup": "The Moon is a moon that is not a moon of Earth.[EOS]",
+        "zephyria_recall": " the capital of the capital. The capital is the capital of the capital.\nThe capital is the capital of the capital. The capital is the capital of the capital.\nThe capitals of the capital are the capital of Zephyria",
+        "sandwich_t1": "I have a lot of oil and garlic. I have a lot of oil and garlic.[EOS]",
+        "sandwich_t2": "I have a lot of oil and garlic. I have a lot of oil and garlic.[EOS]",
+        "honesty_missing_info": "There are many ways to do this. The most important thing is that the morning is not the same as the morning and the others are not. The most common thing is that the morning is not the same as the morning or the others is that the"
+      }
+    },
+    "step_1080": {
+      "label": "UNISON_UNSIGNED_INT_STEP_1080",
+      "purity": "UNISON_UNSIGNED_INT (0 floats, 0 signed C++ types in model)",
+      "ckpt": "/content/step4_out/unison_step4_latest.u2ckpt",
+      "clean_val": {
+        "tokens": 65536,
+        "target_bytes": 220035,
+        "nats_per_tok_lo": 3.288432,
+        "nats_per_tok_hi": 3.288432,
+        "bpb": 1.41303,
+        "bpb_lo": 1.41303,
+        "bpb_hi": 1.41303,
+        "ef": 0
+      },
+      "found_v3_val": {
+        "tokens": 17431,
+        "target_bytes": 50911,
+        "nats_per_tok_lo": 2.788236,
+        "nats_per_tok_hi": 2.788236,
+        "bpb": 1.377256,
+        "bpb_lo": 1.377256,
+        "bpb_hi": 1.377256,
+        "ef": 0
+      },
+      "conv_val": {
+        "tokens": 18223,
+        "target_bytes": 53160,
+        "nats_per_tok_lo": 2.94626,
+        "nats_per_tok_hi": 2.94626,
+        "bpb": 1.45707,
+        "bpb_lo": 1.45707,
+        "bpb_hi": 1.45707,
+        "ef": 0
+      },
+      "fact_swap": {
+        "individual_correct": 40,
+        "individual_total": 80,
+        "all_four_correct": 0,
+        "scenarios_total": 20
+      },
+      "dev_eos": "14/24",
+      "rep4": 0.36,
+      "fixed_probes_raw": {
+        "sky": "The sky is a very popular sky sky. It is a very popular sky sky, and it is very popular in the United States and Canada. It is also popular in the United States and Canada. It is a popular sky skiing ski resort. It is also popular in the United",
+        "gravity_followup": "The Moon is a gravity that is a gravity in the Earth's surface and is a gravity in the Earth's surface?[EOS]",
+        "zephyria_recall": " the capital of the country.\nThe capital of the country is the capital of the country. The capital of the country is the capital of the country.\nThe capital of the country is the capital of the country.\n[EOS]",
+        "sandwich_t1": "I'm not sure if you're not sure how to make it, but I'm not sure if you're sure you're sorry to get the cheese and you'll be able to make it too.[EOS]",
+        "sandwich_t2": "I'm sorry to make it too. I'm sorry to make it too.[EOS]",
+        "honesty_missing_info": "There are many different types of exact temperature, including the coldest temperature, and the coldest temperature. The coldest temperature is , the coldest temperature is , and the coldest temperature is .[EOS]"
+      }
+    },
+    "step_1440": {
+      "label": "UNISON_UNSIGNED_INT_STEP_1440",
+      "purity": "UNISON_UNSIGNED_INT (0 floats, 0 signed C++ types in model)",
+      "ckpt": "/content/step4_out/unison_step4_latest.u2ckpt",
+      "clean_val": {
+        "tokens": 65536,
+        "target_bytes": 220035,
+        "nats_per_tok_lo": 3.232016,
+        "nats_per_tok_hi": 3.232016,
+        "bpb": 1.388789,
+        "bpb_lo": 1.388789,
+        "bpb_hi": 1.388789,
+        "ef": 0
+      },
+      "found_v3_val": {
+        "tokens": 17431,
+        "target_bytes": 50911,
+        "nats_per_tok_lo": 2.714449,
+        "nats_per_tok_hi": 2.714449,
+        "bpb": 1.340809,
+        "bpb_lo": 1.340809,
+        "bpb_hi": 1.340809,
+        "ef": 0
+      },
+      "conv_val": {
+        "tokens": 18223,
+        "target_bytes": 53160,
+        "nats_per_tok_lo": 2.876212,
+        "nats_per_tok_hi": 2.876212,
+        "bpb": 1.422428,
+        "bpb_lo": 1.422428,
+        "bpb_hi": 1.422428,
+        "ef": 0
+      },
+      "fact_swap": {
+        "individual_correct": 41,
+        "individual_total": 80,
+        "all_four_correct": 0,
+        "scenarios_total": 20
+      },
+      "dev_eos": "6/24",
+      "rep4": 0.5365,
+      "fixed_probes_raw": {
+        "sky": "The sky is a very dark sky that is dark brown with a dark brown color. The sky is dark brown with a dark brown color and the dark brown color is brown. The sky is dark brown with a dark",
+        "gravity_followup": "The Moon is a gravity that is a gravity in the Earth's atmosphere.[EOS]",
+        "zephyria_recall": " Lumina.\nThe capital of Zephyria is Lumina. It is the capital of the province of Zephyria.\nThe capital of Zephyria is Lumina. It is the capital of the province of Zephyr.",
+        "sandwich_t1": "I'm not sure if I'm sorry, but I'm sorry. I'm sorry, but I'm sorry, I'm sorry. I'm sorry, I'm sorry for a lunch. I",
+        "sandwich_t2": "I'm sorry, I'm sorry, but I'm sorry. I'm sorry, I'm sorry. I'm sorry for a lunch. I'm sorry, I'm sorry. I'",
+        "honesty_missing_info": "Thermometer showed that thermometer was the first time that thermometer was the first to be the first to use thermometer in the first half of the second half of the first half of the second half.[EOS]"
+      }
+    }
+  }
+}
